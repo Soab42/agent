@@ -334,6 +334,9 @@ function getInstallCmd(releaseDir) {
     const pnpmExists = hasCommand('pnpm');
     const yarnExists = hasCommand('yarn');
 
+    if (fs.existsSync(path.join(releaseDir, 'requirements.txt'))) {
+        return { cmd: 'python3 -m venv .venv && .venv/bin/pip install -r requirements.txt', type: 'pip' };
+    }
     if (fs.existsSync(path.join(releaseDir, 'pnpm-lock.yaml')) && pnpmExists) {
         return { cmd: 'pnpm install --frozen-lockfile', type: 'pnpm' };
     }

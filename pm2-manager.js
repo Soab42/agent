@@ -12,7 +12,7 @@ async function startOrRestartPM2(payload, pushLog) {
     // Helper for PM2 default start command
     const getDefaultStartCmd = (fw, p, pkg) => {
         if (fw === 'NODEJS') return 'npm start';
-        if (fw === 'FASTAPI') return 'uvicorn main:app --host 0.0.0.0 --port ' + p;
+        if (fw === 'FASTAPI') return '.venv/bin/uvicorn main:app --host 0.0.0.0 --port ' + p;
         if (fw === 'NESTJS') return 'node dist/main';
         if (fw === 'NEXTJS') return 'npm run start';
         if (fw === 'REACT_SPA') return `serve -s . -l ${p}`;
