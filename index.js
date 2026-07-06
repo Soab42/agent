@@ -13,6 +13,7 @@ const { handleFileManager } = require('./filemanager');
 const { handleServices } = require('./services');
 const { handleExec } = require('./exec');
 const { handleNginxUpdate, handleNginxGet, handleNginxSave } = require('./nginx-manager');
+const { handleVhost } = require('./vhost-manager');
 const { handleSiteDelete, handleSiteRestart } = require('./site-manager');
 const { handleDbCreds } = require('./db-creds-manager');
 const { handleDbQuery } = require('./db-query');
@@ -28,7 +29,10 @@ if (!AGENT_TOKEN) {
 }
 
 const socket = io(`${CONTROL_PLANE_URL}/agent`, {
-    auth: { token: AGENT_TOKEN },
+    // Report the OS user the agent runs as so the control plane can build
+    // correct site paths (/home/<user>/proplay/...) instead of relying on a
+    // hand-entered sshUser that may not match this process's actual user.
+    auth: { token: AGENT_TOKEN, username: require('os').userInfo().username },
     reconnection: true,
     reconnectionDelay: 3000,
     transports: ['websocket'],
@@ -74,6 +78,19 @@ socket.on('task', async (task) => {
                 break;
             case 'NGINX_SAVE':
                 await handleNginxSave(task, socket);
+                break;
+            case 'NGINX_VHOST_LIST':
+            case 'NGINX_VHOST_GET':
+            case 'NGINX_VHOST_SAVE':
+            case 'NGINX_VHOST_CREATE':
+            case 'NGINX_VHOST_DELETE':
+            case 'NGINX_VHOST_ENABLE':
+            case 'NGINX_VHOST_DISABLE':
+            case 'NGINX_TEST':
+            case 'NGINX_RELOAD':
+            case 'NGINX_STATUS':
+            case 'NGINX_VHOST_SSL':
+                await handleVhost(task, socket);
                 break;
             case 'STREAM_LOGS':
                 streamLogs(task, socket);

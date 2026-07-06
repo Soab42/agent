@@ -41,6 +41,43 @@ async function execCmd(cmd, cwd, pushLog, socket, deployId, siteId, extraEnv = {
     });
 }
 
+/**
+ * Ensure a shared .npmrc exists that auto-approves dependency build scripts.
+ * pnpm v10+ blocks postinstall/build scripts (esbuild, sharp, @tailwindcss/oxide,
+ * unrs-resolver, …) unless approved via `pnpm approve-builds`, which silently
+ * breaks Next.js / Vite production builds. Writing this setting lets every
+ * `pnpm install` — including those inside a user's deploy.sh — build normally.
+ * Returns the shared file path so callers can symlink it into the release tree.
+ */
+function ensureSharedNpmrc(sharedDir, pushLog) {
+    const npmrcPath = path.join(sharedDir, '.npmrc');
+    const line = 'dangerously-allow-all-builds=true';
+    let content = '';
+    try {
+        if (fs.existsSync(npmrcPath)) content = fs.readFileSync(npmrcPath, 'utf8');
+    } catch (e) {}
+    if (!/dangerously-allow-all-builds\s*=\s*true/.test(content)) {
+        const prefix = content && !content.endsWith('\n') ? '\n' : '';
+        fs.writeFileSync(npmrcPath, `${content}${prefix}${line}\n`);
+        if (pushLog) pushLog('🔧 Configured pnpm to auto-approve dependency build scripts (shared/.npmrc)');
+    }
+    return npmrcPath;
+}
+
+/**
+ * Link the shared .npmrc into the release root and (if a subfolder project)
+ * the project dir, mirroring how .env is handled. Symlinks are never flagged
+ * as untracked/modified by git, so this survives `git pull` inside deploy.sh.
+ */
+function linkNpmrc(sharedDir, releaseDir, projectDir, pushLog) {
+    const sharedNpmrc = ensureSharedNpmrc(sharedDir, pushLog);
+    forceSymlink(sharedNpmrc, path.join(releaseDir, '.npmrc'), pushLog);
+    if (projectDir && projectDir !== releaseDir) {
+        if (!fs.existsSync(projectDir)) fs.mkdirSync(projectDir, { recursive: true });
+        forceSymlink(sharedNpmrc, path.join(projectDir, '.npmrc'), pushLog);
+    }
+}
+
 function forceSymlink(target, linkPath, pushLog) {
     if (pushLog) pushLog(`🔗 Creating symlink: ${linkPath} -> ${target}`);
     try {
@@ -176,6 +213,9 @@ async function execDeploy(task, socket) {
                 forceSymlink(path.join(sharedDir, '.env'), path.join(projectDir, '.env'), pushLog);
             }
 
+            // Ensure pnpm auto-approves build scripts for `pnpm install` inside deploy.sh
+            linkNpmrc(sharedDir, releaseDir, projectDir, pushLog);
+
             const shellCmd = process.platform === 'win32' ? 'cmd /c deploy.bat' : 'bash deploy.sh';
             const scriptName = process.platform === 'win32' ? 'deploy.bat' : 'deploy.sh';
 
@@ -221,6 +261,9 @@ async function execDeploy(task, socket) {
             if (payload.root_folder && payload.root_folder !== '.') {
                 forceSymlink(path.join(sharedDir, '.env'), path.join(projectDir, '.env'), pushLog);
             }
+
+            // Ensure pnpm auto-approves dependency build scripts before install
+            linkNpmrc(sharedDir, releaseDir, projectDir, pushLog);
 
             // Step 4: Intelligent Install
             const { cmd: installCmd, type: pkgManager } = getInstallCmd(projectDir);
@@ -273,7 +316,9 @@ async function execDeploy(task, socket) {
 
         // Step 9: PM2 Process Management
         pushLog('⚙️  Managing PM2 process...');
-        if (!pm2Restart) {
+        if (framework === 'REACT_SPA') {
+            pushLog('⏩ REACT_SPA is a static build served by Nginx from current/dist — no PM2 process needed.');
+        } else if (!pm2Restart) {
             pushLog('⏩ Skipping PM2 restart as per settings.');
         } else {
             const { startOrRestartPM2 } = require('./pm2-manager');

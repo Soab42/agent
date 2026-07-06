@@ -5,13 +5,19 @@ const path = require('path');
 const { exec } = require('child_process');
 const { promisify } = require('util');
 const { generateNginxConfig } = require('./nginx');
+const { sanitizeFileName } = require('./vhost-manager');
 
 const execAsync = promisify(exec);
 const NGINX_CONF_DIR = process.env.NGINX_CONF_DIR || '/etc/nginx/sites-enabled';
 
 async function handleNginxGet(task, socket) {
     const { site_name } = task.payload;
-    const configPath = path.join(NGINX_CONF_DIR, `${site_name}.conf`);
+    let configPath;
+    try {
+        configPath = sanitizeFileName(`${site_name}.conf`, NGINX_CONF_DIR);
+    } catch (err) {
+        return socket.emit('nginx:response', { task_id: task.task_id, error: err.message });
+    }
     
     try {
         if (!fs.existsSync(configPath)) {
@@ -26,12 +32,12 @@ async function handleNginxGet(task, socket) {
 
 async function handleNginxSave(task, socket) {
     const { site_name, content } = task.payload;
-    const configPath = path.join(NGINX_CONF_DIR, `${site_name}.conf`);
-    const tempPath = path.join('/tmp', `${site_name}.conf.save`);
 
     try {
+        const configPath = sanitizeFileName(`${site_name}.conf`, NGINX_CONF_DIR);
+        const tempPath = path.join('/tmp', `${site_name}.conf.save`);
         fs.writeFileSync(tempPath, content);
-        await execAsync(`sudo mv ${tempPath} ${configPath}`);
+        await execAsync(`sudo mv '${tempPath}' '${configPath}'`);
         await execAsync('sudo nginx -t && sudo systemctl reload nginx');
         socket.emit('nginx:response', { task_id: task.task_id, success: true });
     } catch (err) {
@@ -45,6 +51,7 @@ async function handleNginxUpdate(task, socket) {
     const { site_name, domain, framework, port, base_path, root_folder, redirects } = payload;
 
     try {
+        sanitizeFileName(`${site_name}.conf`, NGINX_CONF_DIR);
         const config = generateNginxConfig({
             site_name,
             framework,
