@@ -5,6 +5,7 @@ const { promisify } = require('util');
 const fs = require('fs');
 const path = require('path');
 const { generateNginxConfig } = require('./nginx');
+const { acquireFromUpload, acquireFromServerPath } = require('./artifact');
 
 const execFileAsync = promisify(execFile);
 
@@ -189,6 +190,10 @@ async function execDeploy(task, socket) {
         build_cmd, start_cmd, port, release_id, keep_releases, env, base_path,
         startArgs, pm2Restart = true, pm2Instances = '1'
     } = payload;
+
+    const sourceType = payload.source_type || 'GIT';
+    const isGit = sourceType === 'GIT';
+    const isStatic = !!payload.static_site || framework === 'STATIC';
     
     // Track duration and logs
     const startTime = Date.now();
@@ -222,13 +227,15 @@ async function execDeploy(task, socket) {
         fs.mkdirSync(path.join(sharedDir, 'logs'), { recursive: true });
 
         // If previous releases exist, copy the contents of the latest one
-        // This ensures the custom script starts with the previous state (git, node_modules, etc.)
+        // This ensures the custom script starts with the previous state (git, node_modules, etc.).
+        // Only for git sources — uploads/server-path deploys always start from a
+        // clean tree (the artifact/folder IS the full source).
         const previousReleases = fs.readdirSync(releasesDir)
             .filter(f => fs.statSync(path.join(releasesDir, f)).isDirectory() && f !== release_id)
             .sort()
             .reverse();
 
-        if (previousReleases.length > 0) {
+        if (isGit && previousReleases.length > 0) {
             const lastReleaseDir = path.join(releasesDir, previousReleases[0]);
             pushLog(`📦 Restoring state from previous release: ${previousReleases[0]}...`);
             try {
@@ -246,8 +253,38 @@ async function execDeploy(task, socket) {
             const envContent = Object.entries(env || {}).map(([k, v]) => `${k}=${v}`).join('\n');
             fs.writeFileSync(dotEnvPath, envContent, { mode: 0o600 });
         }
-        
-        if (payload.deploy_script) {
+
+        if (sourceType === 'UPLOAD' || sourceType === 'SERVER_PATH') {
+            // Non-git source: bring the files in, then (unless static) install/build.
+            if (sourceType === 'UPLOAD') {
+                await acquireFromUpload(payload, releaseDir, pushLog);
+            } else {
+                await acquireFromServerPath(payload, releaseDir, pushLog);
+            }
+
+            const projectDir = payload.root_folder
+                ? path.join(releaseDir, payload.root_folder)
+                : releaseDir;
+
+            forceSymlink(path.join(sharedDir, '.env'), path.join(releaseDir, '.env'), pushLog);
+            if (payload.root_folder && payload.root_folder !== '.') {
+                if (!fs.existsSync(projectDir)) fs.mkdirSync(projectDir, { recursive: true });
+                forceSymlink(path.join(sharedDir, '.env'), path.join(projectDir, '.env'), pushLog);
+            }
+
+            if (isStatic) {
+                pushLog('🌐 Static site — skipping install/build.');
+            } else {
+                linkNpmrc(sharedDir, releaseDir, projectDir, pushLog);
+                const { cmd: installCmd } = getInstallCmd(projectDir);
+                pushLog(`📦 Installing dependencies (${installCmd})...`);
+                await execCmd(installCmd, projectDir, pushLog, socket, deploy_id, site_id);
+                if (build_cmd) {
+                    pushLog(`🔨 Building (${build_cmd})...`);
+                    await execCmd(build_cmd, projectDir, pushLog, socket, deploy_id, site_id);
+                }
+            }
+        } else if (payload.deploy_script) {
             pushLog('🏃 Executing custom deploy script...');
 
             // If the folder is empty (e.g. first deploy or copy failed), clone the repo
@@ -386,7 +423,9 @@ async function execDeploy(task, socket) {
 
         // Step 9: PM2 Process Management
         pushLog('⚙️  Managing PM2 process...');
-        if (framework === 'REACT_SPA') {
+        if (isStatic) {
+            pushLog('⏩ Static site is served directly by Nginx — no PM2 process needed.');
+        } else if (framework === 'REACT_SPA') {
             pushLog('⏩ REACT_SPA is a static build served by Nginx from current/dist — no PM2 process needed.');
         } else if (!pm2Restart) {
             pushLog('⏩ Skipping PM2 restart as per settings.');

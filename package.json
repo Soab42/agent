@@ -9,6 +9,7 @@
   },
   "dependencies": {
     "@homebridge/node-pty-prebuilt-multiarch": "^0.13.1",
+    "adm-zip": "^0.5.18",
     "dotenv": "^16.4.7",
     "mysql2": "^3.19.1",
     "pg": "^8.20.0",

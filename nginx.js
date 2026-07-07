@@ -79,9 +79,13 @@ server {
 ` : '';
 
     let mainConfig;
-    if (framework === 'REACT_SPA') {
-        const distFolder = root_folder ? path.join('current', root_folder, 'dist') : 'current/dist';
-        const rootPath = base_path ? path.join(base_path, distFolder) : `/var/www/${site_name}/${distFolder}`;
+    if (framework === 'REACT_SPA' || framework === 'STATIC') {
+        // REACT_SPA serves the build output (current/[root/]dist); a STATIC
+        // site serves the release contents directly (current/[root]).
+        const relFolder = framework === 'REACT_SPA'
+            ? (root_folder ? path.join('current', root_folder, 'dist') : 'current/dist')
+            : (root_folder ? path.join('current', root_folder) : 'current');
+        const rootPath = base_path ? path.join(base_path, relFolder) : `/var/www/${site_name}/${relFolder}`;
         mainConfig = `server {
 ${sslConfig}
     server_name ${domain || '_'};
