@@ -5,7 +5,50 @@ const path = require('path');
 
 const NGINX_CONF_DIR = process.env.NGINX_CONF_DIR || '/etc/nginx/sites-enabled';
 
+const NGINX_DOMAIN_RE = /^(?!-)[a-z0-9-]{1,63}(?<!-)(\.(?!-)[a-z0-9-]{1,63}(?<!-))+$/i;
+// nginx directives are whitespace-separated and `;`/`{`/`}` are structural.
+// Any of these in an interpolated value could break out of the intended
+// directive and inject a new one that `nginx -t` would still accept.
+const NGINX_UNSAFE_RE = /[;{}\s]/;
+
+/**
+ * Validate every value that gets interpolated into generated nginx config.
+ * Prevents config injection (e.g. a redirect "to" of `/x; alias /;` exposing
+ * the filesystem, or an SSRF proxy_pass) — `nginx -t` only rejects
+ * syntactically invalid output, not a well-formed malicious directive.
+ */
+function validateNginxInputs({ site_name, port, domain, base_path, root_folder, redirects }) {
+    if (site_name !== undefined && !/^[A-Za-z0-9_.-]+$/.test(String(site_name))) {
+        throw new Error(`Invalid site_name for nginx config: ${site_name}`);
+    }
+    if (port !== undefined && port !== null && port !== '') {
+        const p = Number(port);
+        if (!Number.isInteger(p) || p < 1 || p > 65535) {
+            throw new Error(`Invalid port for nginx config: ${port}`);
+        }
+    }
+    if (domain) {
+        for (const token of String(domain).trim().split(/\s+/).filter(Boolean)) {
+            if (token !== '_' && !NGINX_DOMAIN_RE.test(token)) {
+                throw new Error(`Invalid domain for nginx config: ${token}`);
+            }
+        }
+    }
+    for (const [label, val] of [['base_path', base_path], ['root_folder', root_folder]]) {
+        if (val && /[;{}\n\r]/.test(String(val))) {
+            throw new Error(`Invalid ${label} for nginx config: ${val}`);
+        }
+    }
+    for (const r of redirects || []) {
+        if (NGINX_UNSAFE_RE.test(String(r.from)) || NGINX_UNSAFE_RE.test(String(r.to))) {
+            throw new Error(`Invalid redirect rule (contains disallowed characters): ${r.from} -> ${r.to}`);
+        }
+    }
+}
+
 function generateNginxConfig({ site_name, framework, port, domain, base_path, root_folder, ssl_enabled, redirects = [] }) {
+    validateNginxInputs({ site_name, port, domain, base_path, root_folder, redirects });
+
     let redirectRules = '';
 
     if (redirects && redirects.length > 0) {

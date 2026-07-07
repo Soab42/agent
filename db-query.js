@@ -18,7 +18,11 @@ async function executePgQuery(host, port, database, user, password, query, param
     const client = new pgClient({ host, port, database, user, password });
     await client.connect();
     try {
-        const res = await client.query(query, params);
+        // Only pass params when present — a param-less simple query is required
+        // for statements the extended protocol can't prepare.
+        const res = params && params.length
+            ? await client.query(query, params)
+            : await client.query(query);
         return res.rows;
     } finally {
         await client.end();
@@ -30,7 +34,12 @@ async function executeMysqlQuery(host, port, database, user, password, query, pa
 
     const connection = await mysql.createConnection({ host, port, database, user, password });
     try {
-        const [rows] = await connection.execute(query, params);
+        // connection.execute() uses the prepared-statement protocol, which
+        // rejects many admin/DDL statements (e.g. CREATE USER, GRANT). Use the
+        // plain query protocol when there are no params to bind.
+        const [rows] = params && params.length
+            ? await connection.execute(query, params)
+            : await connection.query(query);
         return rows;
     } finally {
         await connection.end();

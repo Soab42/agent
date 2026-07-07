@@ -3,12 +3,23 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const { exec } = require('child_process');
+const crypto = require('crypto');
+const { execFile } = require('child_process');
 const { promisify } = require('util');
 const { renderVhostTemplate } = require('./vhost-templates');
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 const NGINX_ROOT = process.env.NGINX_ROOT || '/etc/nginx';
+
+/**
+ * Run a command with an argv array and no shell. Every privileged operation
+ * in this module goes through here (or execFileAsync directly) — never a
+ * shell string — so file names, domains, and emails can't be interpreted as
+ * shell syntax regardless of validation correctness upstream.
+ */
+function run(cmd, args, opts = {}) {
+    return execFileAsync(cmd, args, opts);
+}
 
 /**
  * Validate a config file name and resolve it under the given directory.
@@ -72,7 +83,7 @@ function parseVhost(filePath, fileName, enabled) {
 
 async function nginxTest() {
     try {
-        const { stdout, stderr } = await execAsync('sudo nginx -t', { timeout: 15000 });
+        const { stdout, stderr } = await run('sudo', ['nginx', '-t'], { timeout: 15000 });
         return { ok: true, output: `${stderr || ''}${stdout || ''}`.trim() };
     } catch (err) {
         return { ok: false, output: `${err.stderr || ''}${err.stdout || ''}`.trim() || err.message };
@@ -86,14 +97,20 @@ async function testAndReload() {
         err.testOutput = test.output;
         throw err;
     }
-    await execAsync('sudo systemctl reload nginx', { timeout: 15000 });
+    await run('sudo', ['systemctl', 'reload', 'nginx'], { timeout: 15000 });
 }
 
 /** Write content to a root-owned destination via a temp file + sudo mv. */
 async function sudoWrite(destPath, content) {
-    const tmpPath = path.join(os.tmpdir(), `vhost-${Date.now()}-${path.basename(destPath)}`);
-    fs.writeFileSync(tmpPath, content);
-    await execAsync(`sudo mv '${tmpPath}' '${destPath}'`);
+    // Randomized temp name (not derived from a predictable site name) to avoid
+    // a symlink race on a shared /tmp before the privileged mv.
+    const tmpPath = path.join(os.tmpdir(), `vhost-${crypto.randomBytes(8).toString('hex')}.conf`);
+    fs.writeFileSync(tmpPath, content, { mode: 0o644 });
+    try {
+        await run('sudo', ['mv', tmpPath, destPath]);
+    } finally {
+        try { fs.rmSync(tmpPath, { force: true }); } catch (e) {}
+    }
 }
 
 function readIfExists(filePath) {
@@ -192,6 +209,32 @@ async function saveVhost({ file_name, content }) {
     return { success: true };
 }
 
+/** Validate the fields that flow into generated nginx config content. */
+function validateVhostFields({ domains, port, doc_root }) {
+    if (domains !== undefined && domains !== null) {
+        const list = Array.isArray(domains) ? domains : String(domains).split(/\s+/);
+        for (const d of list.map((x) => String(x).trim()).filter(Boolean)) {
+            // Allow public domains plus the nginx catch-all "_".
+            if (d !== '_' && !DOMAIN_RE.test(d)) {
+                throw new Error(`Invalid domain in vhost: ${d}`);
+            }
+        }
+    }
+    if (port !== undefined && port !== null && port !== '') {
+        const p = Number(port);
+        if (!Number.isInteger(p) || p < 1 || p > 65535) {
+            throw new Error(`Invalid port: ${port}`);
+        }
+    }
+    if (doc_root !== undefined && doc_root !== null && doc_root !== '') {
+        // Absolute path, no newlines or nginx directive terminators that could
+        // break out of the `root ...;` line in the generated config.
+        if (!path.isAbsolute(String(doc_root)) || /[;{}\n\r]/.test(String(doc_root))) {
+            throw new Error(`Invalid document root: ${doc_root}`);
+        }
+    }
+}
+
 async function createVhost({ file_name, template, domains, port, doc_root, php_version }) {
     const layoutInfo = detectLayout();
     const filePath = sanitizeFileName(file_name, layoutInfo.sourceDir);
@@ -202,6 +245,8 @@ async function createVhost({ file_name, template, domains, port, doc_root, php_v
     if (fs.existsSync(filePath) || (enabledPath && fs.existsSync(enabledPath))) {
         throw new Error(`A config named ${file_name} already exists`);
     }
+
+    validateVhostFields({ domains, port, doc_root });
 
     const name = file_name.endsWith('.conf') ? file_name.slice(0, -5) : file_name;
     const config = renderVhostTemplate(template, {
@@ -214,14 +259,14 @@ async function createVhost({ file_name, template, domains, port, doc_root, php_v
 
     await sudoWrite(filePath, config);
     if (enabledPath) {
-        await execAsync(`sudo ln -sf '${filePath}' '${enabledPath}'`);
+        await run('sudo', ['ln', '-sf', filePath, enabledPath]);
     }
 
     try {
         await testAndReload();
     } catch (err) {
-        if (enabledPath) await execAsync(`sudo rm -f '${enabledPath}'`);
-        await execAsync(`sudo rm -f '${filePath}'`);
+        if (enabledPath) await run('sudo', ['rm', '-f', enabledPath]);
+        await run('sudo', ['rm', '-f', filePath]);
         throw err;
     }
     return { success: true, path: filePath };
@@ -240,8 +285,8 @@ async function deleteVhost({ file_name }) {
 
     // Only config files are removed — doc roots and logs are never touched.
     const backup = readIfExists(filePath);
-    if (enabledPath) await execAsync(`sudo rm -f '${enabledPath}'`);
-    await execAsync(`sudo rm -f '${filePath}'`);
+    if (enabledPath) await run('sudo', ['rm', '-f', enabledPath]);
+    await run('sudo', ['rm', '-f', filePath]);
 
     try {
         await testAndReload();
@@ -264,11 +309,11 @@ async function enableVhost({ file_name }) {
         throw new Error(`Config not found: ${file_name}`);
     }
 
-    await execAsync(`sudo ln -sf '${filePath}' '${enabledPath}'`);
+    await run('sudo', ['ln', '-sf', filePath, enabledPath]);
     try {
         await testAndReload();
     } catch (err) {
-        await execAsync(`sudo rm -f '${enabledPath}'`);
+        await run('sudo', ['rm', '-f', enabledPath]);
         throw err;
     }
     return { success: true };
@@ -285,14 +330,15 @@ async function disableVhost({ file_name }) {
     }
 
     // Remove only the symlink — the sites-available file is preserved.
-    await execAsync(`sudo rm -f '${enabledPath}'`);
+    await run('sudo', ['rm', '-f', enabledPath]);
     await testAndReload();
     return { success: true };
 }
 
 async function nginxStatus() {
-    const { stdout } = await execAsync(
-        'systemctl show nginx --no-pager --property=ActiveState,SubState,MainPID,ExecMainStartTimestamp',
+    const { stdout } = await run(
+        'systemctl',
+        ['show', 'nginx', '--no-pager', '--property=ActiveState,SubState,MainPID,ExecMainStartTimestamp'],
         { timeout: 5000 },
     );
     const fields = {};
@@ -304,7 +350,7 @@ async function nginxStatus() {
     let version = null;
     try {
         // nginx -v writes to stderr
-        const { stderr } = await execAsync('nginx -v', { timeout: 5000 });
+        const { stderr } = await run('nginx', ['-v'], { timeout: 5000 });
         version = (stderr || '').replace('nginx version:', '').trim() || null;
     } catch (e) {}
 
@@ -329,12 +375,10 @@ const EMAIL_RE = /^[^\s@"';$`|&<>]+@[^\s@"';$`|&<>]+\.[^\s@"';$`|&<>]+$/;
 /** Ensure certbot + the nginx plugin are installed (Debian/Ubuntu). */
 async function ensureCertbot() {
     try {
-        await execAsync('certbot --version', { timeout: 10000 });
+        await run('certbot', ['--version'], { timeout: 10000 });
     } catch (e) {
-        await execAsync(
-            'sudo apt-get update && sudo apt-get install -y certbot python3-certbot-nginx',
-            { timeout: 180000 },
-        );
+        await run('sudo', ['apt-get', 'update'], { timeout: 180000 });
+        await run('sudo', ['apt-get', 'install', '-y', 'certbot', 'python3-certbot-nginx'], { timeout: 180000 });
     }
 }
 
@@ -360,10 +404,12 @@ async function issueSsl({ domains, email }) {
 
     await ensureCertbot();
 
-    const domainArgs = clean.map((d) => `-d ${d}`).join(' ');
-    const cmd = `sudo certbot --nginx ${domainArgs} --non-interactive --agree-tos -m ${email} --redirect`;
+    // argv array (no shell): each domain becomes its own -d token, email is a
+    // single argument — no string interpolation into a shell command line.
+    const domainArgs = clean.flatMap((d) => ['-d', d]);
+    const args = ['certbot', '--nginx', ...domainArgs, '--non-interactive', '--agree-tos', '-m', email, '--redirect'];
     try {
-        const { stdout, stderr } = await execAsync(cmd, { timeout: 110000 });
+        const { stdout, stderr } = await run('sudo', args, { timeout: 110000 });
         return { success: true, output: `${stderr || ''}${stdout || ''}`.trim() };
     } catch (err) {
         const out = `${err.stderr || ''}${err.stdout || ''}`.trim();

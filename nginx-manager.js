@@ -2,13 +2,35 @@
 
 const fs = require('fs');
 const path = require('path');
-const { exec } = require('child_process');
+const os = require('os');
+const crypto = require('crypto');
+const { execFile } = require('child_process');
 const { promisify } = require('util');
 const { generateNginxConfig } = require('./nginx');
 const { sanitizeFileName } = require('./vhost-manager');
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 const NGINX_CONF_DIR = process.env.NGINX_CONF_DIR || '/etc/nginx/sites-enabled';
+
+function run(cmd, args, opts = {}) {
+    return execFileAsync(cmd, args, opts);
+}
+
+/** Write content to a root-owned nginx path via a randomized temp file + sudo mv. */
+async function sudoWriteConfig(destPath, content) {
+    const tempPath = path.join(os.tmpdir(), `nginx-${crypto.randomBytes(8).toString('hex')}.conf`);
+    fs.writeFileSync(tempPath, content, { mode: 0o644 });
+    try {
+        await run('sudo', ['mv', tempPath, destPath]);
+    } finally {
+        try { fs.rmSync(tempPath, { force: true }); } catch (e) {}
+    }
+}
+
+async function testAndReload() {
+    await run('sudo', ['nginx', '-t']);
+    await run('sudo', ['systemctl', 'reload', 'nginx']);
+}
 
 async function handleNginxGet(task, socket) {
     const { site_name } = task.payload;
@@ -18,7 +40,7 @@ async function handleNginxGet(task, socket) {
     } catch (err) {
         return socket.emit('nginx:response', { task_id: task.task_id, error: err.message });
     }
-    
+
     try {
         if (!fs.existsSync(configPath)) {
             return socket.emit('nginx:response', { task_id: task.task_id, error: `Nginx config not found for ${site_name} at expected path: ${configPath}` });
@@ -34,11 +56,12 @@ async function handleNginxSave(task, socket) {
     const { site_name, content } = task.payload;
 
     try {
+        // sanitizeFileName rejects any site_name with path/shell metacharacters,
+        // so configPath (and the derived destination) is always a safe,
+        // in-directory path before the privileged mv runs.
         const configPath = sanitizeFileName(`${site_name}.conf`, NGINX_CONF_DIR);
-        const tempPath = path.join('/tmp', `${site_name}.conf.save`);
-        fs.writeFileSync(tempPath, content);
-        await execAsync(`sudo mv '${tempPath}' '${configPath}'`);
-        await execAsync('sudo nginx -t && sudo systemctl reload nginx');
+        await sudoWriteConfig(configPath, content);
+        await testAndReload();
         socket.emit('nginx:response', { task_id: task.task_id, success: true });
     } catch (err) {
         socket.emit('nginx:response', { task_id: task.task_id, error: err.message });
@@ -51,7 +74,15 @@ async function handleNginxUpdate(task, socket) {
     const { site_name, domain, framework, port, base_path, root_folder, redirects } = payload;
 
     try {
-        sanitizeFileName(`${site_name}.conf`, NGINX_CONF_DIR);
+        // Validate + resolve target paths first; sanitizeFileName throws on any
+        // unsafe site_name before we build/move anything.
+        const enabledFile = sanitizeFileName(`${site_name}.conf`, NGINX_CONF_DIR);
+        const availableDir = NGINX_CONF_DIR.replace('sites-enabled', 'sites-available');
+        const hasAvailableDir = fs.existsSync(availableDir);
+        const availableFile = hasAvailableDir
+            ? sanitizeFileName(`${site_name}.conf`, availableDir)
+            : null;
+
         const config = generateNginxConfig({
             site_name,
             framework,
@@ -64,37 +95,28 @@ async function handleNginxUpdate(task, socket) {
         });
         console.log(`📄 Generated Nginx config (first 100 chars): ${config.substring(0, 100)}...`);
 
-        const tempPath = path.join('/tmp', `${site_name}.conf`);
-        fs.writeFileSync(tempPath, config);
-
         // Debian-style robust update: available -> enabled link
-        const availableDir = NGINX_CONF_DIR.replace('sites-enabled', 'sites-available');
-        const availableFile = path.join(availableDir, `${site_name}.conf`);
-        const enabledFile = path.join(NGINX_CONF_DIR, `${site_name}.conf`);
-
-        // 1. Move to sites-available if it exists, otherwise just sites-enabled
-        if (fs.existsSync(availableDir)) {
-            await execAsync(`sudo mv ${tempPath} ${availableFile}`);
-            // 2. Ensure symlink exists in sites-enabled
+        if (availableFile) {
+            await sudoWriteConfig(availableFile, config);
+            // Ensure a symlink (not a stale regular file) sits in sites-enabled
             try {
-                // Remove if it's a regular file instead of a link
                 const stat = fs.lstatSync(enabledFile);
                 if (!stat.isSymbolicLink()) {
-                    await execAsync(`sudo rm -f ${enabledFile}`);
+                    await run('sudo', ['rm', '-f', enabledFile]);
                 }
             } catch (e) {}
-            await execAsync(`sudo ln -sf ${availableFile} ${enabledFile}`);
+            await run('sudo', ['ln', '-sf', availableFile, enabledFile]);
         } else {
-            await execAsync(`sudo mv ${tempPath} ${enabledFile}`);
+            await sudoWriteConfig(enabledFile, config);
         }
 
-        await execAsync('sudo nginx -t && sudo systemctl reload nginx');
+        await testAndReload();
 
         console.log(`✅ Nginx config updated for ${site_name}`);
         socket.emit('nginx:response', { task_id: task_id, success: true });
     } catch (err) {
         console.error(`❌ Failed to update Nginx for ${site_name}: ${err.message}`);
-        socket.emit('nginx:response', { 
+        socket.emit('nginx:response', {
             task_id: task_id,
             error: err.message
         });
