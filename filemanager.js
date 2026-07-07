@@ -21,9 +21,41 @@ function isTextFile(filePath) {
 
 const os = require('os');
 
+// The file manager is a deliberately broad "browse my server" feature
+// (gated server-side by SERVER_FILE_*/SITE_FILE_* permissions), so it can't
+// be jailed to a single directory the way a site-scoped API would be. It
+// CAN be kept out of directories that have no legitimate reason to appear
+// in a web-app file browser and whose exposure would be catastrophic —
+// credentials, keys, and OS config. Configurable via env for deployments
+// that use a different layout than /var/www + /home/<user>/proplay.
+const ALLOWED_ROOTS = (process.env.FS_ALLOWED_ROOTS || '/var/www,/home,/root/proplay')
+    .split(',')
+    .map((p) => path.resolve(p.trim()))
+    .filter(Boolean);
+
+const BLOCKED_SEGMENTS = new Set(['.ssh', '.aws', '.gnupg', '.docker']);
+
 function safePath(inputPath) {
-    // Normalize and prevent going above root weirdly
+    if (typeof inputPath !== 'string' || inputPath.includes('\0')) {
+        throw new Error('Invalid path');
+    }
+    // Normalize away ../ segments etc.
     const resolved = path.resolve(inputPath || '/');
+
+    const withinAllowedRoot = ALLOWED_ROOTS.some(
+        (root) => resolved === root || resolved.startsWith(root + path.sep),
+    );
+    if (!withinAllowedRoot) {
+        throw new Error(
+            `Access denied: "${resolved}" is outside the allowed directories (${ALLOWED_ROOTS.join(', ')})`,
+        );
+    }
+
+    const segments = resolved.split(path.sep);
+    if (segments.some((seg) => BLOCKED_SEGMENTS.has(seg))) {
+        throw new Error(`Access denied: "${resolved}" touches a protected directory`);
+    }
+
     return resolved;
 }
 

@@ -1,14 +1,51 @@
 'use strict';
 
-const { execSync, spawn } = require('child_process');
+const { execSync, execFile, spawn } = require('child_process');
+const { promisify } = require('util');
 const fs = require('fs');
 const path = require('path');
 const { generateNginxConfig } = require('./nginx');
+
+const execFileAsync = promisify(execFile);
 
 const NGINX_CONF_DIR = process.env.NGINX_CONF_DIR || '/etc/nginx/sites-enabled';
 
 const SITES_ROOT = process.env.SITES_ROOT || '/var/www';
 
+// site_name/release_id/branch all end up in file paths, nginx config
+// filenames, and PM2 process names — validating them once up front (see
+// assertSafe* below) closes off path/command injection across every
+// downstream use, rather than re-validating (or forgetting to) at each spot.
+const SAFE_NAME_RE = /^[A-Za-z0-9_.-]+$/;
+const SAFE_BRANCH_RE = /^[A-Za-z0-9_./-]+$/;
+
+function assertSafeName(value, label) {
+    if (!value || typeof value !== 'string' || !SAFE_NAME_RE.test(value)) {
+        throw new Error(`Invalid ${label}: ${JSON.stringify(value)}`);
+    }
+    return value;
+}
+
+function assertSafeBranch(value) {
+    if (!value || typeof value !== 'string' || !SAFE_BRANCH_RE.test(value)) {
+        throw new Error(`Invalid branch: ${JSON.stringify(value)}`);
+    }
+    return value;
+}
+
+/** Strip any embedded credential (see buildCloneUrl) before this ever hits a log line. */
+function redactUrl(url) {
+    try {
+        const u = new URL(url);
+        if (u.username) u.username = '***';
+        u.password = '';
+        return u.toString();
+    } catch {
+        return url;
+    }
+}
+
+// `cmd` here is always a hardcoded literal ('pnpm'/'yarn'), never user input.
 function hasCommand(cmd) {
     try {
         execSync(`command -v ${cmd} > /dev/null 2>&1`);
@@ -27,10 +64,10 @@ async function execCmd(cmd, cwd, pushLog, socket, deployId, siteId, extraEnv = {
     return new Promise((resolve, reject) => {
         pushLog(`$ ${cmd}`);
         const parts = cmd.split(' ');
-        const proc = spawn(parts[0], parts.slice(1), { 
-            cwd, 
-            shell: true, 
-            env: { ...process.env, ...extraEnv } 
+        const proc = spawn(parts[0], parts.slice(1), {
+            cwd,
+            shell: true,
+            env: { ...process.env, ...extraEnv }
         });
         proc.stdout.on('data', d => pushLog(d.toString().trimEnd(), 'stdout'));
         proc.stderr.on('data', d => pushLog(d.toString().trimEnd(), 'stderr'));
@@ -38,6 +75,30 @@ async function execCmd(cmd, cwd, pushLog, socket, deployId, siteId, extraEnv = {
             if (code !== 0) reject(new Error(`Command failed with exit code ${code}: ${cmd}`));
             else resolve();
         });
+    });
+}
+
+/**
+ * Argv-array runner (no shell) for fixed-structure commands built from
+ * values the operator never intended as raw shell input (branch names,
+ * generated paths, clone URLs). Unlike execCmd, nothing here can ever be
+ * reinterpreted as shell syntax regardless of its contents.
+ */
+async function runArgv(argv, cwd, pushLog, logLine) {
+    return new Promise((resolve, reject) => {
+        pushLog(`$ ${logLine || argv.join(' ')}`);
+        const proc = spawn(argv[0], argv.slice(1), { cwd, shell: false, env: process.env });
+        let stderr = '';
+        proc.stdout.on('data', d => pushLog(d.toString().trimEnd(), 'stdout'));
+        proc.stderr.on('data', d => {
+            stderr += d.toString();
+            pushLog(d.toString().trimEnd(), 'stderr');
+        });
+        proc.on('close', code => {
+            if (code !== 0) reject(new Error(`Command failed with exit code ${code}: ${logLine || argv[0]}`));
+            else resolve();
+        });
+        proc.on('error', reject);
     });
 }
 
@@ -78,36 +139,26 @@ function linkNpmrc(sharedDir, releaseDir, projectDir, pushLog) {
     }
 }
 
+/**
+ * Atomic symlink swap: create the new link at a temp path, then rename()
+ * over the target. rename() is atomic on the same filesystem, so there is
+ * never a moment where linkPath doesn't exist — the previous
+ * unlink-then-symlink approach had exactly that window, and if the
+ * symlinkSync call failed (or the process died) after the unlink, the site
+ * was left completely broken (no "current" at all) with no automatic
+ * recovery. Most critical for the `current` release switch (Step 7 below),
+ * but applied uniformly since .env/.npmrc symlinks benefit the same way.
+ */
 function forceSymlink(target, linkPath, pushLog) {
     if (pushLog) pushLog(`🔗 Creating symlink: ${linkPath} -> ${target}`);
+    const tempLinkPath = `${linkPath}.tmp-${process.pid}-${Date.now()}`;
     try {
-        // Aggressive removal: try fs.rmSync first
-        fs.rmSync(linkPath, { recursive: true, force: true });
-        
-        // Double check with lstat and unlink if it still exists (handles some edge cases on networked filesystems)
-        try {
-            if (fs.lstatSync(linkPath).isSymbolicLink()) {
-                fs.unlinkSync(linkPath);
-            }
-        } catch (e) {}
-    } catch (e) {
-        if (pushLog) pushLog(`⚠️ Warning during symlink cleanup: ${e.message}`, 'stderr');
-    }
-    
-    try {
-        fs.symlinkSync(target, linkPath);
+        fs.rmSync(tempLinkPath, { recursive: true, force: true });
+        fs.symlinkSync(target, tempLinkPath);
+        fs.renameSync(tempLinkPath, linkPath);
     } catch (err) {
-        if (err.code === 'EEXIST') {
-            if (pushLog) pushLog(`🚨 EEXIST error persisting at ${linkPath}. Attempting shell override...`, 'stderr');
-            try {
-                execSync(`rm -rf "${linkPath}"`);
-                fs.symlinkSync(target, linkPath);
-            } catch (finalErr) {
-                throw new Error(`Failed to create symlink at ${linkPath} even after forced removal: ${finalErr.message}`);
-            }
-        } else {
-            throw err;
-        }
+        try { fs.rmSync(tempLinkPath, { recursive: true, force: true }); } catch {}
+        throw new Error(`Failed to create symlink at ${linkPath}: ${err.message}`);
     }
 }
 
@@ -157,6 +208,14 @@ async function execDeploy(task, socket) {
     const currentLink = path.join(siteRoot, 'current');
 
     try {
+        // Validate once up front — these three values flow into shell
+        // commands, file paths, nginx config filenames, and PM2 process
+        // names throughout the rest of this function and pm2-manager.js.
+        assertSafeName(site_name, 'site_name');
+        assertSafeName(release_id, 'release_id');
+        if (branch) assertSafeBranch(branch);
+        if (payload.branch) assertSafeBranch(payload.branch);
+
         // Step 1: Ensure directories exist
         pushLog('📁 Preparing release directory...');
         fs.mkdirSync(releaseDir, { recursive: true });
@@ -174,7 +233,7 @@ async function execDeploy(task, socket) {
             pushLog(`📦 Restoring state from previous release: ${previousReleases[0]}...`);
             try {
                 // Using cp -a to preserve permissions, symlinks, and hidden files (.)
-                execSync(`cp -a ${lastReleaseDir}/. ${releaseDir}/`);
+                await execFileAsync('cp', ['-a', `${lastReleaseDir}/.`, `${releaseDir}/`]);
                 pushLog('✅ State restored.');
             } catch (e) {
                 pushLog(`⚠️ Could not restore state: ${e.message}`, 'stderr');
@@ -197,7 +256,12 @@ async function execDeploy(task, socket) {
                 pushLog(`🔗 Directory is empty. Initializing repository: ${payload.repo_url} (${payload.branch})...`);
                 if (!fs.existsSync(siteRoot)) fs.mkdirSync(siteRoot, { recursive: true });
                 const cloneUrl = buildCloneUrl(payload.repo_url, payload.github_token);
-                await execCmd(`git clone --depth=1 --branch ${payload.branch} ${cloneUrl} .`, releaseDir, pushLog, socket, deploy_id, site_id);
+                await runArgv(
+                    ['git', 'clone', '--depth=1', '--branch', payload.branch, cloneUrl, '.'],
+                    releaseDir,
+                    pushLog,
+                    `git clone --depth=1 --branch ${payload.branch} ${redactUrl(cloneUrl)} .`,
+                );
             }
 
             // Always link shared .env to the release root and project root (if subfolder used)
@@ -245,7 +309,12 @@ async function execDeploy(task, socket) {
             // Step 3: Git clone
             pushLog(`🔗 Cloning ${repo_url} (${branch})...`);
             const cloneUrl = buildCloneUrl(repo_url, payload.github_token);
-            await execCmd(`git clone --depth=1 --branch ${branch} ${cloneUrl} .`, releaseDir, pushLog, socket, deploy_id, site_id);
+            await runArgv(
+                ['git', 'clone', '--depth=1', '--branch', branch, cloneUrl, '.'],
+                releaseDir,
+                pushLog,
+                `git clone --depth=1 --branch ${branch} ${redactUrl(cloneUrl)} .`,
+            );
 
             const projectDir = payload.root_folder ? path.join(releaseDir, payload.root_folder) : releaseDir;
             if (payload.root_folder) {
@@ -310,8 +379,9 @@ async function execDeploy(task, socket) {
             const tempNginxPath = path.join(releaseDir, `${site_name}.conf`);
             fs.writeFileSync(tempNginxPath, nginxConfig);
 
-            await execCmd(`sudo mv ${tempNginxPath} ${finalNginxPath}`, releaseDir, pushLog, socket, deploy_id, site_id);
-            await execCmd('sudo nginx -t && sudo systemctl reload nginx', releaseDir, pushLog, socket, deploy_id, site_id);
+            await runArgv(['sudo', 'mv', tempNginxPath, finalNginxPath], releaseDir, pushLog);
+            await runArgv(['sudo', 'nginx', '-t'], releaseDir, pushLog);
+            await runArgv(['sudo', 'systemctl', 'reload', 'nginx'], releaseDir, pushLog);
         }
 
         // Step 9: PM2 Process Management
@@ -334,8 +404,8 @@ async function execDeploy(task, socket) {
             }, pushLog);
         }
 
-        // Step 10: Prune old releases
-        pruneReleases(releasesDir, keep_releases || 5, pushLog);
+        // Step 10: Prune old releases (never the one "current" now points to)
+        pruneReleases(releasesDir, keep_releases || 5, pushLog, release_id);
 
         // Get commit metadata if available
         let commitSha = null, commitAuthor = null, commitMessage = null;
@@ -408,9 +478,16 @@ function getDefaultStartCmd(framework, port, pkgManager) {
 }
 
 
-function pruneReleases(releasesDir, keep, pushLog) {
+function pruneReleases(releasesDir, keep, pushLog, activeReleaseId) {
     try {
-        const releases = fs.readdirSync(releasesDir).sort();
+        // Exclude the release "current" now points to from deletion — a
+        // lexicographic sort doesn't guarantee it's among the newest (e.g.
+        // if a release was retried and re-created), so without this a prune
+        // could delete the files out from under the live site.
+        const releases = fs
+            .readdirSync(releasesDir)
+            .filter((r) => r !== activeReleaseId)
+            .sort();
         const toDelete = releases.slice(0, Math.max(0, releases.length - keep));
         for (const rel of toDelete) {
             fs.rmSync(path.join(releasesDir, rel), { recursive: true, force: true });

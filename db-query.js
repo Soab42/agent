@@ -12,25 +12,25 @@ try {
     console.warn('Database drivers (pg, mysql2) not found. Database queries may fail.');
 }
 
-async function executePgQuery(host, port, database, user, password, query) {
+async function executePgQuery(host, port, database, user, password, query, params) {
     if (!pgClient) throw new Error('Postgres driver (pg) not installed on agent');
-    
+
     const client = new pgClient({ host, port, database, user, password });
     await client.connect();
     try {
-        const res = await client.query(query);
+        const res = await client.query(query, params);
         return res.rows;
     } finally {
         await client.end();
     }
 }
 
-async function executeMysqlQuery(host, port, database, user, password, query) {
+async function executeMysqlQuery(host, port, database, user, password, query, params) {
     if (!mysql) throw new Error('MySQL driver (mysql2) not installed on agent');
 
     const connection = await mysql.createConnection({ host, port, database, user, password });
     try {
-        const [rows] = await connection.execute(query);
+        const [rows] = await connection.execute(query, params);
         return rows;
     } finally {
         await connection.end();
@@ -45,7 +45,7 @@ async function handleDbQuery(task, socket) {
     };
 
     try {
-        const { credentialId, query, queryOverride } = payload;
+        const { credentialId, query, queryOverride, params } = payload;
         const creds = loadCreds();
         const cred = creds.find(c => c.id === credentialId);
 
@@ -65,8 +65,8 @@ async function handleDbQuery(task, socket) {
         const { host, port, engine } = payload;
 
         const result = await (engine === 'postgres'
-            ? executePgQuery(host, port, dbName, username, password, queryOverride || query)
-            : executeMysqlQuery(host, port, dbName, username, password, queryOverride || query));
+            ? executePgQuery(host, port, dbName, username, password, queryOverride || query, params)
+            : executeMysqlQuery(host, port, dbName, username, password, queryOverride || query, params));
 
         respond(result);
     } catch (err) {

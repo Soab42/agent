@@ -1,7 +1,7 @@
 'use strict';
-const { exec, execSync } = require('child_process');
+const { execFile } = require('child_process');
 const { promisify } = require('util');
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 
 /**
  * Parse `systemctl show <name> --no-pager` output into a structured object.
@@ -22,9 +22,13 @@ function parseSystemctlShow(output) {
  */
 async function getServiceStatus(name) {
     try {
-        const { stdout } = await execAsync(
-            `systemctl show "${name}" --no-pager --property=ActiveState,SubState,LoadState,Description,FragmentPath,MainPID,ExecMainStartTimestamp,ActiveEnterTimestamp`,
-            { timeout: 5000 }
+        const { stdout } = await execFileAsync(
+            'systemctl',
+            [
+                'show', name, '--no-pager',
+                '--property=ActiveState,SubState,LoadState,Description,FragmentPath,MainPID,ExecMainStartTimestamp,ActiveEnterTimestamp',
+            ],
+            { timeout: 5000 },
         );
         const f = parseSystemctlShow(stdout);
         return {
@@ -93,7 +97,7 @@ async function handleServices(task, socket) {
 
             case 'SERVICE_START': {
                 const { name } = payload;
-                await execAsync(`sudo systemctl start "${name}"`, { timeout: 15000 });
+                await execFileAsync('sudo', ['systemctl', 'start', name], { timeout: 15000 });
                 const status = await getServiceStatus(name);
                 respond({ name, action: 'started', status });
                 break;
@@ -101,7 +105,7 @@ async function handleServices(task, socket) {
 
             case 'SERVICE_STOP': {
                 const { name } = payload;
-                await execAsync(`sudo systemctl stop "${name}"`, { timeout: 15000 });
+                await execFileAsync('sudo', ['systemctl', 'stop', name], { timeout: 15000 });
                 const status = await getServiceStatus(name);
                 respond({ name, action: 'stopped', status });
                 break;
@@ -109,7 +113,7 @@ async function handleServices(task, socket) {
 
             case 'SERVICE_RESTART': {
                 const { name } = payload;
-                await execAsync(`sudo systemctl restart "${name}"`, { timeout: 20000 });
+                await execFileAsync('sudo', ['systemctl', 'restart', name], { timeout: 20000 });
                 const status = await getServiceStatus(name);
                 respond({ name, action: 'restarted', status });
                 break;

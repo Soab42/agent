@@ -39,9 +39,10 @@ const CREDS_DIR = getProplayDir();
 const CREDS_FILE = path.join(CREDS_DIR, 'db_credentials.json');
 
 function ensureDir() {
-    console.log(CREDS_DIR, CREDS_FILE);
     if (!fs.existsSync(CREDS_DIR)) {
-        fs.mkdirSync(CREDS_DIR, { recursive: true });
+        fs.mkdirSync(CREDS_DIR, { recursive: true, mode: 0o700 });
+    } else {
+        try { fs.chmodSync(CREDS_DIR, 0o700); } catch {}
     }
 }
 
@@ -61,7 +62,11 @@ function loadCreds() {
 
 function saveCreds(creds) {
     ensureDir();
-    fs.writeFileSync(CREDS_FILE, JSON.stringify(creds, null, 2), 'utf8');
+    // 0600: this file holds (encrypted, but still sensitive) DB credential
+    // records — previously written with the default umask (world-readable
+    // on most systems).
+    fs.writeFileSync(CREDS_FILE, JSON.stringify(creds, null, 2), { encoding: 'utf8', mode: 0o600 });
+    try { fs.chmodSync(CREDS_FILE, 0o600); } catch {}
 }
 
 async function handleDbCreds(task, socket) {

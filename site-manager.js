@@ -2,13 +2,23 @@
 
 const fs = require('fs');
 const path = require('path');
-const { exec } = require('child_process');
+const { execFile } = require('child_process');
 const { promisify } = require('util');
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 const NGINX_CONF_DIR = process.env.NGINX_CONF_DIR || '/etc/nginx/sites-enabled';
+// Same allowed-roots policy as filemanager.js — the only directories a site's
+// files are ever deployed under.
+const DELETABLE_ROOTS = (process.env.FS_ALLOWED_ROOTS || '/var/www,/home,/root/proplay')
+    .split(',')
+    .map((p) => path.resolve(p.trim()))
+    .filter(Boolean);
 
 const { startOrRestartPM2 } = require('./pm2-manager');
+
+function isValidId(value) {
+    return typeof value === 'string' && /^[A-Za-z0-9_-]+$/.test(value);
+}
 
 /**
  * Clean up all server-side resources for a site.
@@ -25,20 +35,22 @@ async function handleSiteDelete(task, socket) {
 
     try {
         // 1. Delete PM2 process
-        try {
-            await execAsync(`pm2 delete ${site_id}`);
-            await execAsync('pm2 save');
-            results.pm2 = true;
-        } catch (e) {
-            // Ignore if process doesn't exist under old name
-            console.warn(`PM2: Could not delete process ${site_id}: ${e.message}`);
+        if (isValidId(site_id)) {
+            try {
+                await execFileAsync('pm2', ['delete', site_id]);
+                await execFileAsync('pm2', ['save']);
+                results.pm2 = true;
+            } catch (e) {
+                // Ignore if process doesn't exist under old name
+                console.warn(`PM2: Could not delete process ${site_id}: ${e.message}`);
+            }
         }
 
-        if (payload.port) {
+        if (payload.port && isValidId(site_name)) {
             try {
                 const pmName = `${site_name}-${payload.port}`;
-                await execAsync(`pm2 delete ${pmName}`);
-                await execAsync('pm2 save');
+                await execFileAsync('pm2', ['delete', pmName]);
+                await execFileAsync('pm2', ['save']);
                 results.pm2 = true;
             } catch (e) {
                 // Ignore if process doesn't exist under new name
@@ -47,10 +59,14 @@ async function handleSiteDelete(task, socket) {
 
         // 2. Delete Nginx config
         try {
+            if (!isValidId(site_name)) {
+                throw new Error(`Invalid site_name: ${site_name}`);
+            }
             const configPath = path.join(NGINX_CONF_DIR, `${site_name}.conf`);
             if (fs.existsSync(configPath)) {
-                await execAsync(`sudo rm ${configPath}`);
-                await execAsync('sudo nginx -t && sudo systemctl reload nginx');
+                await execFileAsync('sudo', ['rm', configPath]);
+                await execFileAsync('sudo', ['nginx', '-t']);
+                await execFileAsync('sudo', ['systemctl', 'reload', 'nginx']);
                 results.nginx = true;
             }
         } catch (e) {
@@ -59,13 +75,20 @@ async function handleSiteDelete(task, socket) {
 
         // 3. Delete site folder
         try {
-            if (base_path && fs.existsSync(base_path)) {
-                // Security check: ensure we are not deleting something dangerous
-                if (base_path.length > 5 && (base_path.startsWith('/var/www') || base_path.includes('/proplay/'))) {
-                    fs.rmSync(base_path, { recursive: true, force: true });
+            if (base_path && typeof base_path === 'string') {
+                // Resolve first, then check containment — a naive
+                // startsWith('/var/www') on an un-resolved path is bypassable
+                // with "/var/www/../../etc" (rmSync follows the ".." same as
+                // any other fs call).
+                const resolved = path.resolve(base_path);
+                const isDeletable = DELETABLE_ROOTS.some(
+                    (root) => resolved !== root && resolved.startsWith(root + path.sep),
+                );
+                if (isDeletable && fs.existsSync(resolved)) {
+                    fs.rmSync(resolved, { recursive: true, force: true });
                     results.files = true;
                 } else {
-                    console.warn(`Files: Skip deletion of potentially dangerous path: ${base_path}`);
+                    console.warn(`Files: Skip deletion of potentially dangerous path: ${resolved}`);
                 }
             }
         } catch (e) {

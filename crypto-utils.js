@@ -4,8 +4,14 @@ const crypto = require('crypto');
 const ALGORITHM = 'aes-256-gcm';
 
 function getKey() {
-    const secret = process.env.ENCRYPTION_KEY || '36e26527868f6eb660b55baae7dc431bbe80ee99fd20d167ccc6b47461658c81';
-    const salt = process.env.AGENT_TOKEN || 'proplay-default-salt';
+    const secret = process.env.ENCRYPTION_KEY;
+    const salt = process.env.AGENT_TOKEN;
+    if (!secret) {
+        throw new Error('ENCRYPTION_KEY environment variable is required and must not be empty.');
+    }
+    if (!salt) {
+        throw new Error('AGENT_TOKEN environment variable is required and must not be empty.');
+    }
     return crypto.scryptSync(secret, salt, 32);
 }
 
