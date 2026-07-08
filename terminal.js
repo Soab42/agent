@@ -2,7 +2,28 @@
 
 const os = require('os');
 const fs = require('fs');
+const path = require('path');
 const { spawn } = require('child_process');
+
+/**
+ * Resolve the closest existing directory to the requested cwd. If the exact
+ * path doesn't exist yet (e.g. a site with no `current` release, or a
+ * rootFolder that isn't built), walk up its ancestors so the shell still
+ * lands as near the intended location as possible instead of jumping all the
+ * way back to $HOME.
+ */
+function resolveExistingDir(requested) {
+    const home = os.homedir() || process.cwd();
+    if (!requested) return home;
+    let dir = path.resolve(requested);
+    while (dir && dir !== path.dirname(dir)) {
+        try {
+            if (fs.existsSync(dir) && fs.statSync(dir).isDirectory()) return dir;
+        } catch { /* keep walking up */ }
+        dir = path.dirname(dir);
+    }
+    return home;
+}
 
 let pty;
 try {
@@ -22,12 +43,11 @@ function handleTerminal(task, socket) {
 
         try {
             let ptyProcess;
-            let cwd = task.payload.cwd || os.homedir() || process.cwd();
-            
-            // Safety check: if directory doesn't exist, fallback to home
-            if (cwd && !fs.existsSync(cwd)) {
-                console.warn(`⚠️ Requested CWD does not exist: ${cwd}. Falling back to ${os.homedir()}`);
-                cwd = os.homedir();
+            const requestedCwd = task.payload.cwd || os.homedir() || process.cwd();
+            // Land as close to the requested dir as exists (walk up if needed).
+            const cwd = resolveExistingDir(requestedCwd);
+            if (cwd !== path.resolve(requestedCwd)) {
+                console.warn(`⚠️ Requested CWD does not exist: ${requestedCwd}. Using nearest existing dir: ${cwd}`);
             }
             let useBasicSpawn = !pty;
 
