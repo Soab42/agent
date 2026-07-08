@@ -5,24 +5,54 @@ const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
 
-/**
- * Resolve the closest existing directory to the requested cwd. If the exact
- * path doesn't exist yet (e.g. a site with no `current` release, or a
- * rootFolder that isn't built), walk up its ancestors so the shell still
- * lands as near the intended location as possible instead of jumping all the
- * way back to $HOME.
- */
-function resolveExistingDir(requested) {
+function isDir(p) {
+    try { return fs.existsSync(p) && fs.statSync(p).isDirectory(); } catch { return false; }
+}
+
+/** Walk up ancestors until an existing directory is found (fallback: $HOME). */
+function nearestExistingDir(requested) {
     const home = os.homedir() || process.cwd();
     if (!requested) return home;
     let dir = path.resolve(requested);
     while (dir && dir !== path.dirname(dir)) {
-        try {
-            if (fs.existsSync(dir) && fs.statSync(dir).isDirectory()) return dir;
-        } catch { /* keep walking up */ }
+        if (isDir(dir)) return dir;
         dir = path.dirname(dir);
     }
     return home;
+}
+
+/** Newest release under <siteRoot>/releases (release ids are ISO timestamps → last sorted). */
+function latestReleaseDir(siteRoot) {
+    const releasesDir = path.join(siteRoot, 'releases');
+    try {
+        const dirs = fs.readdirSync(releasesDir).filter((d) => isDir(path.join(releasesDir, d))).sort();
+        if (dirs.length) return path.join(releasesDir, dirs[dirs.length - 1]);
+    } catch { /* no releases dir */ }
+    return null;
+}
+
+/**
+ * Resolve where a site terminal should land. Prefer the exact requested path
+ * (…/current[/rootFolder]); if the `current` symlink doesn't exist yet, fall
+ * back to the LATEST release (keeping the rootFolder tail); otherwise walk up
+ * to the nearest existing ancestor instead of dropping to $HOME.
+ */
+function resolveTerminalCwd(requested) {
+    if (!requested) return nearestExistingDir(requested);
+    const resolved = path.resolve(requested);
+    if (isDir(resolved)) return resolved;
+
+    // Missing `current` → substitute the newest release, preserving any tail
+    // (e.g. the project rootFolder) after the `current` segment.
+    const parts = resolved.split(path.sep);
+    const ci = parts.lastIndexOf('current');
+    if (ci !== -1) {
+        const siteRoot = parts.slice(0, ci).join(path.sep);
+        const tail = parts.slice(ci + 1);
+        const latest = latestReleaseDir(siteRoot);
+        if (latest) return nearestExistingDir(path.join(latest, ...tail));
+    }
+    return nearestExistingDir(resolved);
 }
 
 let pty;
@@ -44,10 +74,10 @@ function handleTerminal(task, socket) {
         try {
             let ptyProcess;
             const requestedCwd = task.payload.cwd || os.homedir() || process.cwd();
-            // Land as close to the requested dir as exists (walk up if needed).
-            const cwd = resolveExistingDir(requestedCwd);
+            // Prefer current release; else latest release; else nearest existing dir.
+            const cwd = resolveTerminalCwd(requestedCwd);
             if (cwd !== path.resolve(requestedCwd)) {
-                console.warn(`⚠️ Requested CWD does not exist: ${requestedCwd}. Using nearest existing dir: ${cwd}`);
+                console.warn(`⚠️ Requested CWD does not exist: ${requestedCwd}. Using: ${cwd}`);
             }
             let useBasicSpawn = !pty;
 
