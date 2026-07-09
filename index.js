@@ -17,6 +17,8 @@ const { handleVhost } = require('./vhost-manager');
 const { handleSiteDelete, handleSiteRestart } = require('./site-manager');
 const { handleDbCreds } = require('./db-creds-manager');
 const { handleDbQuery } = require('./db-query');
+const { handleDbBackup } = require('./db-backup');
+const { handleCronExec } = require('./cron-exec');
 
 
 const CONTROL_PLANE_URL = process.env.CONTROL_PLANE_URL || 'http://localhost:3001';
@@ -128,6 +130,14 @@ socket.on('task', async (task) => {
                 break;
             case 'DB_QUERY':
                 await handleDbQuery(task, socket);
+                break;
+            case 'DB_DUMP':
+            case 'DB_RESTORE':
+            case 'DB_BACKUP_DELETE':
+                await handleDbBackup(task, socket);
+                break;
+            case 'CRON_RUN_COMMAND':
+                handleCronExec(task, socket);
                 break;
             case 'SITE_DELETE':
                 await handleSiteDelete(task, socket);

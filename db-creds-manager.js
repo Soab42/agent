@@ -152,4 +152,4 @@ async function handleDbCreds(task, socket) {
     }
 }
 
-module.exports = { handleDbCreds, loadCreds };
+module.exports = { handleDbCreds, loadCreds, getProplayDir };
