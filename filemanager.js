@@ -28,7 +28,12 @@ const os = require('os');
 // in a web-app file browser and whose exposure would be catastrophic —
 // credentials, keys, and OS config. Configurable via env for deployments
 // that use a different layout than /var/www + /home/<user>/proplay.
-const ALLOWED_ROOTS = (process.env.FS_ALLOWED_ROOTS || '/var/www,/home,/root/proplay')
+//
+// /root is included so the explorer can open the home of a server whose SSH
+// user is root (the default landing folder resolves to /root there). The
+// BLOCKED_SEGMENTS guard below still keeps the sensitive dotfile dirs
+// (.ssh/.aws/.gnupg/.docker) out regardless of which root they live under.
+const ALLOWED_ROOTS = (process.env.FS_ALLOWED_ROOTS || '/var/www,/home,/root')
     .split(',')
     .map((p) => path.resolve(p.trim()))
     .filter(Boolean);
