@@ -121,3 +121,6 @@ dist
 
 # macOS Store
 .DS_Store
+
+# pnpm lockfile — intentionally untracked
+pnpm-lock.yaml
