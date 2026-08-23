@@ -60,17 +60,13 @@ ${logLines(name)}
 `;
 }
 
-function laravelTemplate({ name, domains, docRoot, phpSock }) {
-    return `server {
-    listen 80;
-    server_name ${domains.join(' ')};
-
-${logLines(name)}
-
-    root ${docRoot}/public;
-    index index.php index.html;
-
-    location / {
+/**
+ * The PHP-serving location blocks shared by this file's LARAVEL template and
+ * the deploy-layout generator in nginx.js — kept in one place so the two
+ * Laravel paths (standalone vhost vs deployed Site) can't drift apart.
+ */
+function phpLocationBlocks(phpSock) {
+    return `    location / {
         try_files $uri $uri/ /index.php?$query_string;
     }
 
@@ -81,7 +77,20 @@ ${logLines(name)}
 
     location ~ /\\.ht {
         deny all;
-    }
+    }`;
+}
+
+function laravelTemplate({ name, domains, docRoot, phpSock }) {
+    return `server {
+    listen 80;
+    server_name ${domains.join(' ')};
+
+${logLines(name)}
+
+    root ${docRoot}/public;
+    index index.php index.html;
+
+${phpLocationBlocks(phpSock)}
 }
 `;
 }
@@ -141,4 +150,4 @@ function renderVhostTemplate(template, { name, domains, port, docRoot, phpVersio
     }
 }
 
-module.exports = { renderVhostTemplate, TEMPLATE_KEYS };
+module.exports = { renderVhostTemplate, TEMPLATE_KEYS, resolvePhpSock, phpLocationBlocks };

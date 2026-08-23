@@ -2,6 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { resolvePhpSock, phpLocationBlocks } = require('./vhost-templates');
 
 const NGINX_CONF_DIR = process.env.NGINX_CONF_DIR || '/etc/nginx/sites-enabled';
 
@@ -17,7 +18,12 @@ const NGINX_UNSAFE_RE = /[;{}\s]/;
  * the filesystem, or an SSRF proxy_pass) — `nginx -t` only rejects
  * syntactically invalid output, not a well-formed malicious directive.
  */
-function validateNginxInputs({ site_name, port, domain, base_path, root_folder, redirects }) {
+function validateNginxInputs({ site_name, port, domain, base_path, root_folder, redirects, php_version }) {
+    // php_version is interpolated into a fastcgi socket path, so pin the shape
+    // before it can reach the filesystem or the config.
+    if (php_version !== undefined && php_version !== null && php_version !== '' && !/^\d+\.\d+$/.test(String(php_version))) {
+        throw new Error(`Invalid php_version for nginx config: ${php_version}`);
+    }
     if (site_name !== undefined && !/^[A-Za-z0-9_.-]+$/.test(String(site_name))) {
         throw new Error(`Invalid site_name for nginx config: ${site_name}`);
     }
@@ -46,8 +52,8 @@ function validateNginxInputs({ site_name, port, domain, base_path, root_folder, 
     }
 }
 
-function generateNginxConfig({ site_name, framework, port, domain, base_path, root_folder, ssl_enabled, redirects = [] }) {
-    validateNginxInputs({ site_name, port, domain, base_path, root_folder, redirects });
+function generateNginxConfig({ site_name, framework, port, domain, base_path, root_folder, ssl_enabled, redirects = [], php_version }) {
+    validateNginxInputs({ site_name, port, domain, base_path, root_folder, redirects, php_version });
 
     let redirectRules = '';
 
@@ -100,6 +106,28 @@ ${redirectRules}
     location / {
         try_files $uri $uri/ /index.html;
     }
+
+    gzip on;
+    gzip_types text/plain text/css application/json application/javascript text/xml application/xml;
+}
+`;
+    } else if (framework === 'LARAVEL') {
+        // Laravel is served directly by php-fpm out of the release's public/
+        // dir — there is no long-running process to proxy to.
+        const relFolder = root_folder ? path.join('current', root_folder) : 'current';
+        const appRoot = base_path ? path.join(base_path, relFolder) : `/var/www/${site_name}/${relFolder}`;
+        mainConfig = `server {
+${sslConfig}
+    server_name ${domain || '_'};
+
+    access_log /var/log/nginx/${site_name}.access.log;
+    error_log /var/log/nginx/${site_name}.error.log;
+
+    root ${appRoot}/public;
+    index index.php index.html;
+
+${redirectRules}
+${phpLocationBlocks(resolvePhpSock(php_version))}
 
     gzip on;
     gzip_types text/plain text/css application/json application/javascript text/xml application/xml;

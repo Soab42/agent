@@ -16,6 +16,12 @@ const DELETABLE_ROOTS = (process.env.FS_ALLOWED_ROOTS || '/var/www,/home,/root/p
 
 const { startOrRestartPM2 } = require('./pm2-manager');
 
+/** systemd unit for a php-fpm pool. Shape-checked: it reaches sudo systemctl. */
+function phpFpmUnit(phpVersion) {
+    if (phpVersion && /^\d+\.\d+$/.test(String(phpVersion))) return `php${phpVersion}-fpm`;
+    return 'php-fpm';
+}
+
 function isValidId(value) {
     return typeof value === 'string' && /^[A-Za-z0-9_-]+$/.test(value);
 }
@@ -30,10 +36,22 @@ async function handleSiteDelete(task, socket) {
     const results = {
         pm2: false,
         nginx: false,
-        files: false
+        files: false,
+        docker: false
     };
 
     try {
+        // 0. Docker sites have a container instead of a PM2 process.
+        if (payload.framework === 'DOCKER') {
+            try {
+                const { removeContainer } = require('./docker-manager');
+                await removeContainer({ site_id, site_name, port: payload.port }, (m) => console.log(m));
+                results.docker = true;
+            } catch (e) {
+                console.warn(`Docker: Could not remove container for ${site_name}: ${e.message}`);
+            }
+        }
+
         // 1. Delete PM2 process
         if (isValidId(site_id)) {
             try {
@@ -133,16 +151,36 @@ async function handleSiteRestart(task, socket) {
             throw new Error(`Project directory not found: ${projectDir}. Have you deployed yet?`);
         }
 
-        await startOrRestartPM2({
-            site_id,
-            site_name,
-            framework,
-            port,
-            start_cmd,
-            start_args,
-            pm2_instances,
-            project_dir: projectDir
-        }, pushLog);
+        if (framework === 'DOCKER') {
+            const { startOrRestartContainer } = require('./docker-manager');
+            await startOrRestartContainer({
+                site_id,
+                site_name,
+                port,
+                docker_file: payload.docker_file,
+                project_dir: projectDir
+            }, pushLog);
+        } else if (framework === 'LARAVEL') {
+            // No per-site process: clear the caches php-fpm is holding and
+            // reload the pool so the worker picks up the current release.
+            pushLog('🧹 Clearing Laravel caches...');
+            await execFileAsync('php', ['artisan', 'optimize:clear'], { cwd: projectDir })
+                .catch((e) => pushLog(`⚠️  optimize:clear failed: ${e.message}`, 'stderr'));
+            pushLog('🔄 Reloading PHP-FPM...');
+            await execFileAsync('sudo', ['systemctl', 'reload', phpFpmUnit(payload.php_version)])
+                .catch((e) => pushLog(`⚠️  PHP-FPM reload failed: ${e.message}`, 'stderr'));
+        } else {
+            await startOrRestartPM2({
+                site_id,
+                site_name,
+                framework,
+                port,
+                start_cmd,
+                start_args,
+                pm2_instances,
+                project_dir: projectDir
+            }, pushLog);
+        }
 
         socket.emit('site:response', { task_id, success: true });
         console.log(`✅ Site restart completed for ${site_name}`);

@@ -25,6 +25,12 @@ const COMMAND_MAP = {
     'server:reboot':   'sudo shutdown -r +0',
     'apt:update':      'sudo apt-get update -y && sudo apt-get upgrade -y',
     'docker:install':  'curl -fsSL https://get.docker.com | sh',
+    // Server-wide, argument-less only. Per-site container actions go through
+    // the typed DEPLOY / SITE_RESTART tasks, never a parameterized passthrough
+    // here — the prefix allowlist only holds for fixed commands.
+    'docker:ps':       'sudo docker ps -a --format "table {{.Names}}\\t{{.State}}\\t{{.Status}}\\t{{.Ports}}\\t{{.Image}}"',
+    'docker:restart':  'sudo systemctl restart docker',
+    'docker:prune':    'sudo docker system prune -f',
     'nvm:install':     'curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.39.0/install.sh | bash',
     'ufw:status':      'sudo ufw status verbose',
     'sysinfo':         'uname -a && df -h && free -h && uptime',

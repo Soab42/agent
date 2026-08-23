@@ -91,7 +91,8 @@ async function handleNginxUpdate(task, socket) {
             base_path,
             root_folder,
             ssl_enabled: payload.ssl_enabled,
-            redirects
+            redirects,
+            php_version: payload.php_version
         });
         console.log(`📄 Generated Nginx config (first 100 chars): ${config.substring(0, 100)}...`);
 

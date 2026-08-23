@@ -19,6 +19,7 @@ const { handleDbCreds } = require('./db-creds-manager');
 const { handleDbQuery } = require('./db-query');
 const { handleDbBackup } = require('./db-backup');
 const { handleCronExec } = require('./cron-exec');
+const { handleSiteGc } = require('./gc');
 
 
 const CONTROL_PLANE_URL = process.env.CONTROL_PLANE_URL || 'http://localhost:3001';
@@ -49,7 +50,49 @@ socket.on('connect', async () => {
     metricsTimer = await startMetrics(socket, METRICS_INTERVAL);
 });
 
+// Without this, every handshake failure is silent: the process sits there
+// "running" with nothing after the startup line, which is
+// indistinguishable from a healthy idle agent. Transport/TLS/DNS problems
+// all land here.
+socket.on('connect_error', (err) => {
+    console.error(
+        `❌ Cannot reach control plane at ${CONTROL_PLANE_URL}: ${err.message}` +
+        (err.description ? ` (${err.description})` : ''),
+    );
+
+    // The most common misconfiguration by far. The control plane is normally the
+    // control PANEL origin, which only works because a reverse proxy in front of
+    // it forwards /socket.io to the backend (see nginx-app.conf). Point the agent
+    // at a panel with no such proxy — a local `next start`, or a deployment where
+    // that nginx block is missing — and the handshake reaches Next.js, which has
+    // no /socket.io route. We only use the `websocket` transport, so there is no
+    // polling fallback to mask it: it surfaces as a timeout or "websocket error"
+    // with nothing in any log but this one.
+    if (/timeout|websocket error|xhr poll error|400|404/i.test(String(err.message))) {
+        console.error(
+            '   The origin answered but did not speak Socket.IO. Check that:\n' +
+            '     • the reverse proxy in front of this origin forwards /socket.io\n' +
+            '       to the backend (nginx-app.conf has the block to copy), or\n' +
+            '     • CONTROL_PLANE_URL points straight at the backend — that is what\n' +
+            '       local development without a proxy needs (e.g. http://localhost:3000).',
+        );
+    }
+});
+
 socket.on('disconnect', (reason) => {
+    // 'io server disconnect' means the handshake reached the control plane and
+    // was *rejected* — the gateway hung up on us. In practice that is almost
+    // always an AGENT_TOKEN with no matching server row in the database this
+    // control plane talks to: a token issued by a different environment, or a
+    // server that was deleted from the panel. Reconnecting cannot fix it, so
+    // say so instead of retrying quietly forever.
+    if (reason === 'io server disconnect') {
+        console.error(
+            `❌ Control plane rejected this agent (AGENT_TOKEN not recognised by ${CONTROL_PLANE_URL}).\n` +
+            `   Re-add this server in the control panel and reinstall with the new token.`,
+        );
+        return;
+    }
     console.warn(`⚠️  Agent disconnected: ${reason}`);
     if (metricsTimer) {
         clearInterval(metricsTimer);
@@ -68,6 +111,15 @@ socket.on('task', async (task) => {
         switch (task.action) {
             case 'DEPLOY':
                 await execDeploy(task, socket);
+                break;
+            // Rebuilding a pruned release is a deploy of a specific commit —
+            // same install/build/nginx/process flow, so it runs through the
+            // same handler (see restore_commit / restore_archive in executor.js).
+            case 'RESTORE':
+                await execDeploy(task, socket);
+                break;
+            case 'SITE_GC':
+                await handleSiteGc(task, socket);
                 break;
             case 'ROLLBACK':
                 await rollback(task, socket);

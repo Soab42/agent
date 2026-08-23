@@ -14,7 +14,7 @@ function isValidId(value) {
 
 async function rollback(task, socket) {
     const { site_id, payload } = task;
-    const { site_name, release_id, port } = payload;
+    const { site_name, release_id, port, base_path } = payload;
 
     if (!isValidId(site_name) || !isValidId(release_id)) {
         console.error(`Rollback failed: invalid site_name/release_id`);
@@ -22,13 +22,27 @@ async function rollback(task, socket) {
         return;
     }
 
-    const siteRoot = path.join(SITES_ROOT, site_name);
+    // base_path is what deploys actually use (/home/<user>/proplay/<domain>);
+    // falling back to SITES_ROOT/<site_name> only covers the legacy layout.
+    const siteRoot = base_path || path.join(SITES_ROOT, site_name);
     const releaseDir = path.join(siteRoot, 'releases', release_id);
     const currentLink = path.join(siteRoot, 'current');
 
     try {
         if (!fs.existsSync(releaseDir)) {
-            throw new Error(`Release directory not found: ${release_id}`);
+            // The control plane decides between rollback and restore from the
+            // deployment's recorded state, so reaching here means that record
+            // disagreed with the disk. Say which it is: a plain "failed"
+            // leaves no way to tell a missing release from a broken restart.
+            socket.emit('deploy:status', {
+                siteId: site_id,
+                status: 'FAILED',
+                needsRestore: true,
+                releaseId: release_id,
+                failedStep: `Release ${release_id} has no files on this server — it must be restored, not rolled back.`,
+            });
+            console.error(`Rollback failed: release ${release_id} is not on disk`);
+            return;
         }
 
         // Atomic swap: create the new symlink at a temp name, then rename()

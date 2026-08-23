@@ -25,6 +25,12 @@ async function startOrRestartPM2(payload, pushLog) {
         if (fw === 'NESTJS') return 'node dist/main';
         if (fw === 'NEXTJS') return 'npm run start';
         if (fw === 'REACT_SPA') return `serve -s . -l ${p}`;
+        // These two have no PM2 process at all (php-fpm / docker). Reaching
+        // here means a misrouted call — fail loudly rather than running
+        // `npm start` inside a PHP or Docker project.
+        if (fw === 'LARAVEL' || fw === 'DOCKER') {
+            throw new Error(`${fw} sites are not managed by PM2`);
+        }
         return 'npm start';
     };
 

@@ -6,6 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const { generateNginxConfig } = require('./nginx');
 const { acquireFromUpload, acquireFromServerPath } = require('./artifact');
+const releaseStore = require('./release-store');
 
 const execFileAsync = promisify(execFile);
 
@@ -194,6 +195,8 @@ async function execDeploy(task, socket) {
     const sourceType = payload.source_type || 'GIT';
     const isGit = sourceType === 'GIT';
     const isStatic = !!payload.static_site || framework === 'STATIC';
+    const isDocker = framework === 'DOCKER';
+    const phpVersion = payload.php_version;
     
     // Track duration and logs
     const startTime = Date.now();
@@ -226,25 +229,47 @@ async function execDeploy(task, socket) {
         fs.mkdirSync(releaseDir, { recursive: true });
         fs.mkdirSync(path.join(sharedDir, 'logs'), { recursive: true });
 
-        // If previous releases exist, copy the contents of the latest one
-        // This ensures the custom script starts with the previous state (git, node_modules, etc.).
-        // Only for git sources — uploads/server-path deploys always start from a
-        // clean tree (the artifact/folder IS the full source).
-        const previousReleases = fs.readdirSync(releasesDir)
-            .filter(f => fs.statSync(path.join(releasesDir, f)).isDirectory() && f !== release_id)
-            .sort()
-            .reverse();
-
-        if (isGit && previousReleases.length > 0) {
-            const lastReleaseDir = path.join(releasesDir, previousReleases[0]);
-            pushLog(`📦 Restoring state from previous release: ${previousReleases[0]}...`);
-            try {
-                // Using cp -a to preserve permissions, symlinks, and hidden files (.)
-                await execFileAsync('cp', ['-a', `${lastReleaseDir}/.`, `${releaseDir}/`]);
-                pushLog('✅ State restored.');
-            } catch (e) {
-                pushLog(`⚠️ Could not restore state: ${e.message}`, 'stderr');
-            }
+        // Git sources check out of a shared per-site clone (shared/repo)
+        // instead of physically copying the previous release. The old approach
+        // (`cp -a <previous>/. <new>/`) duplicated .git and node_modules into
+        // every release, so a site cost keep_releases copies of both — the
+        // dominant source of disk use under /var/www. It also meant the
+        // non-script git path below cloned into an already-populated
+        // directory, which git refuses outright.
+        let repoCache = null;
+        let baseCommit = null;
+        const gitBranch = payload.branch || branch;
+        // A RESTORE task rebuilds a release whose files were pruned: same
+        // release id, same commit, rebuilt from the shared stores. It differs
+        // from a deploy only in *which* commit it checks out, so it reuses
+        // this whole function rather than duplicating the install/build/nginx/
+        // process-management flow.
+        const restoreCommit = payload.restore_commit || null;
+        if (restoreCommit) {
+            pushLog(`♻️  Restoring release ${release_id} from commit ${String(restoreCommit).slice(0, 8)}...`);
+        }
+        if (isGit && repo_url) {
+            const cloneUrl = buildCloneUrl(repo_url, payload.github_token);
+            repoCache = await releaseStore.ensureRepoCache({
+                sharedDir,
+                cloneUrl,
+                cleanUrl: repo_url,
+                displayUrl: redactUrl(repo_url),
+                pushLog,
+            });
+            baseCommit = await releaseStore.resolveCommit({
+                cacheDir: repoCache,
+                ref: restoreCommit || gitBranch,
+                pushLog,
+            });
+            await releaseStore.materializeRelease({
+                cacheDir: repoCache,
+                releaseDir,
+                releaseId: release_id,
+                branch: gitBranch,
+                commit: baseCommit,
+                pushLog,
+            });
         }
 
         // Step 2: Write .env to shared (only provision it if it doesn't exist)
@@ -256,7 +281,15 @@ async function execDeploy(task, socket) {
 
         if (sourceType === 'UPLOAD' || sourceType === 'SERVER_PATH') {
             // Non-git source: bring the files in, then (unless static) install/build.
-            if (sourceType === 'UPLOAD') {
+            if (payload.restore_archive) {
+                // The original upload/source path is long gone; the archive
+                // written when this release was pruned is the only copy.
+                await releaseStore.restoreFromArchive({
+                    archivePath: payload.restore_archive,
+                    releaseDir,
+                    pushLog,
+                });
+            } else if (sourceType === 'UPLOAD') {
                 await acquireFromUpload(payload, releaseDir, pushLog);
             } else {
                 await acquireFromServerPath(payload, releaseDir, pushLog);
@@ -274,11 +307,14 @@ async function execDeploy(task, socket) {
 
             if (isStatic) {
                 pushLog('🌐 Static site — skipping install/build.');
+            } else if (isDocker) {
+                pushLog('🐳 Docker site — install/build happens inside the image.');
             } else {
                 linkNpmrc(sharedDir, releaseDir, projectDir, pushLog);
-                const { cmd: installCmd } = getInstallCmd(projectDir);
-                pushLog(`📦 Installing dependencies (${installCmd})...`);
-                await execCmd(installCmd, projectDir, pushLog, socket, deploy_id, site_id);
+                await installDependencies({
+                    sharedDir, projectDir, framework, pushLog,
+                    socket, deployId: deploy_id, siteId: site_id,
+                });
                 if (build_cmd) {
                     pushLog(`🔨 Building (${build_cmd})...`);
                     await execCmd(build_cmd, projectDir, pushLog, socket, deploy_id, site_id);
@@ -287,18 +323,11 @@ async function execDeploy(task, socket) {
         } else if (payload.deploy_script) {
             pushLog('🏃 Executing custom deploy script...');
 
-            // If the folder is empty (e.g. first deploy or copy failed), clone the repo
-            const isEmpty = fs.readdirSync(releaseDir).length === 0;
-            if (isEmpty && payload.repo_url) {
-                pushLog(`🔗 Directory is empty. Initializing repository: ${payload.repo_url} (${payload.branch})...`);
-                if (!fs.existsSync(siteRoot)) fs.mkdirSync(siteRoot, { recursive: true });
-                const cloneUrl = buildCloneUrl(payload.repo_url, payload.github_token);
-                await runArgv(
-                    ['git', 'clone', '--depth=1', '--branch', payload.branch, cloneUrl, '.'],
-                    releaseDir,
-                    pushLog,
-                    `git clone --depth=1 --branch ${payload.branch} ${redactUrl(cloneUrl)} .`,
-                );
+            // The release tree is already a worktree of shared/repo at this
+            // point (see Step 1), checked out on a branch tracking
+            // origin/<branch> so a script's own `git pull` still works.
+            if (isGit && !repo_url) {
+                pushLog('ℹ️  No repository configured — the deploy script runs against an empty release directory.');
             }
 
             // Always link shared .env to the release root and project root (if subfolder used)
@@ -343,15 +372,8 @@ async function execDeploy(task, socket) {
 
             await execCmd(shellCmd, releaseDir, pushLog, socket, deploy_id, site_id, deployEnv);
         } else {
-            // Step 3: Git clone
-            pushLog(`🔗 Cloning ${repo_url} (${branch})...`);
-            const cloneUrl = buildCloneUrl(repo_url, payload.github_token);
-            await runArgv(
-                ['git', 'clone', '--depth=1', '--branch', branch, cloneUrl, '.'],
-                releaseDir,
-                pushLog,
-                `git clone --depth=1 --branch ${branch} ${redactUrl(cloneUrl)} .`,
-            );
+            // Step 3: source tree — already checked out from shared/repo in Step 1.
+            pushLog(`📌 Deploying ${redactUrl(repo_url)} @ ${gitBranch} (${(baseCommit || '').slice(0, 8)})`);
 
             const projectDir = payload.root_folder ? path.join(releaseDir, payload.root_folder) : releaseDir;
             if (payload.root_folder) {
@@ -371,15 +393,35 @@ async function execDeploy(task, socket) {
             // Ensure pnpm auto-approves dependency build scripts before install
             linkNpmrc(sharedDir, releaseDir, projectDir, pushLog);
 
-            // Step 4: Intelligent Install
-            const { cmd: installCmd, type: pkgManager } = getInstallCmd(projectDir);
-            pushLog(`📦 Installing dependencies (${installCmd})...`);
-            await execCmd(installCmd, projectDir, pushLog, socket, deploy_id, site_id);
+            let pkgManager = null;
+
+            if (isDocker) {
+                // Everything a Docker site needs is installed inside the image;
+                // the host release dir is just the build context.
+                pushLog('🐳 Docker site — install/build happens inside the image.');
+            } else {
+                // Step 4: Intelligent Install (shared dependency cache aware)
+                pkgManager = await installDependencies({
+                    sharedDir, projectDir, framework, pushLog,
+                    socket, deployId: deploy_id, siteId: site_id,
+                });
+            }
 
             // Step 5: Build
-            const defaultBuildCmd = ['NEXTJS', 'NESTJS', 'REACT_SPA'].includes(framework)
-                ? (pkgManager === 'pnpm' ? 'pnpm build' : 'npm run build')
-                : null;
+            let defaultBuildCmd = null;
+            if (['NEXTJS', 'NESTJS', 'REACT_SPA'].includes(framework)) {
+                defaultBuildCmd = pkgManager === 'pnpm' ? 'pnpm build' : 'npm run build';
+            } else if (framework === 'LARAVEL') {
+                // Laravel's "build" is the artisan warm-up. migrate runs first so
+                // the cached config can't outlive a schema it doesn't match.
+                // storage:link is parenthesised so its "already exists" failure
+                // is tolerated without also swallowing a failed migrate — `&&`
+                // and `||` are left-associative, so a bare trailing `|| true`
+                // would mask an error anywhere earlier in the chain.
+                defaultBuildCmd = 'php artisan migrate --force'
+                    + ' && php artisan config:cache && php artisan route:cache && php artisan view:cache'
+                    + ' && (php artisan storage:link || true)';
+            }
             let effectiveBuild = build_cmd || defaultBuildCmd;
 
             if (effectiveBuild) {
@@ -411,7 +453,8 @@ async function execDeploy(task, socket) {
                 domain: payload.domain || site_name,
                 base_path: siteRoot,
                 root_folder: payload.root_folder,
-                ssl_enabled: payload.ssl_enabled
+                ssl_enabled: payload.ssl_enabled,
+                php_version: phpVersion
             });
             const tempNginxPath = path.join(releaseDir, `${site_name}.conf`);
             fs.writeFileSync(tempNginxPath, nginxConfig);
@@ -421,9 +464,20 @@ async function execDeploy(task, socket) {
             await runArgv(['sudo', 'systemctl', 'reload', 'nginx'], releaseDir, pushLog);
         }
 
-        // Step 9: PM2 Process Management
-        pushLog('⚙️  Managing PM2 process...');
-        if (isStatic) {
+        // Step 9: Process Management
+        pushLog('⚙️  Managing site process...');
+        if (isDocker) {
+            const { startOrRestartContainer } = require('./docker-manager');
+            await startOrRestartContainer({
+                site_id,
+                site_name,
+                port,
+                docker_file: payload.docker_file,
+                project_dir: activeProjectDir
+            }, pushLog);
+        } else if (framework === 'LARAVEL') {
+            pushLog('⏩ Laravel is served by php-fpm from current/public — no PM2 process needed.');
+        } else if (isStatic) {
             pushLog('⏩ Static site is served directly by Nginx — no PM2 process needed.');
         } else if (framework === 'REACT_SPA') {
             pushLog('⏩ REACT_SPA is a static build served by Nginx from current/dist — no PM2 process needed.');
@@ -443,11 +497,48 @@ async function execDeploy(task, socket) {
             }, pushLog);
         }
 
-        // Step 10: Prune old releases (never the one "current" now points to)
-        pruneReleases(releasesDir, keep_releases || 5, pushLog, release_id);
+        // Step 10: Prune old releases (never the one "current" now points to).
+        // Only the newest `keep_releases` keep their files; older deployments
+        // stay in history and are rebuilt from shared/repo on demand, so the
+        // default is deliberately small.
+        const prunable = selectPrunableReleases(releasesDir, keep_releases || 3, release_id);
+        const prunedReleases = [];
+        for (const rel of prunable) {
+            // A git release can always be rebuilt from shared/repo, so its
+            // files are pure cache. An upload/server-path release cannot —
+            // archiving the source tree (minus reinstallable dependencies) is
+            // the only thing that keeps it restorable at all.
+            const archivePath = isGit
+                ? null
+                : await releaseStore.archiveRelease({ sharedDir, releasesDir, releaseId: rel, pushLog });
+            try {
+                fs.rmSync(path.join(releasesDir, rel), { recursive: true, force: true });
+                pushLog(`🗑️  Pruned old release: ${rel}`);
+                prunedReleases.push({ releaseId: rel, archivePath });
+            } catch (e) {
+                pushLog(`⚠️  Could not prune ${rel}: ${e.message}`, 'stderr');
+            }
+        }
+        // The git worktree records and dependency caches those releases owned
+        // outlive the directories themselves unless explicitly released.
+        await releaseStore.releaseWorktreeMetadata({
+            sharedDir,
+            releaseIds: prunedReleases.map((r) => r.releaseId),
+        });
+        releaseStore.pruneDepCaches({ sharedDir, releasesDir, pushLog });
+        if (prunedReleases.length) {
+            // Tells the control plane these deployments no longer have files
+            // on disk, so it can offer "restore" instead of "rollback" for
+            // them rather than dispatching a rollback that cannot work.
+            socket.emit('deploy:pruned', {
+                siteId: site_id,
+                deployId: deploy_id,
+                releases: prunedReleases,
+            });
+        }
 
         // Get commit metadata if available
-        let commitSha = null, commitAuthor = null, commitMessage = null;
+        let commitSha = baseCommit, commitAuthor = null, commitMessage = null;
         try {
             const gitOutput = execSync('git log -1 --pretty=format:\'%H|%an|%s\' 2>/dev/null', { cwd: projectDirForFinal }).toString().trim();
             const parts = gitOutput.split('|');
@@ -484,10 +575,39 @@ async function execDeploy(task, socket) {
     }
 }
 
-function getInstallCmd(releaseDir) {
+/**
+ * Install dependencies, reusing a shared node_modules when another release
+ * already installed this exact lockfile (see release-store.js). On a hit the
+ * install is skipped entirely; on a miss it runs normally and the result is
+ * promoted into the cache for the next release to borrow.
+ */
+async function installDependencies({ sharedDir, projectDir, framework, pushLog, socket, deployId, siteId }) {
+    const { cmd, type } = getInstallCmd(projectDir, framework);
+    // Only node_modules is shared: composer/pip install into vendor/.venv and
+    // are not keyed by a lockfile this cache understands.
+    const cacheable = ['pnpm', 'yarn', 'npm'].includes(type);
+    const key = cacheable ? releaseStore.depCacheKey({ projectDir, pkgManager: type }) : null;
+
+    if (key && releaseStore.linkDepCache({ sharedDir, projectDir, key, pushLog })) {
+        return type;
+    }
+
+    pushLog(`📦 Installing dependencies (${cmd})...`);
+    await execCmd(cmd, projectDir, pushLog, socket, deployId, siteId);
+    if (key) releaseStore.promoteDepCache({ sharedDir, projectDir, key, pushLog });
+    return type;
+}
+
+function getInstallCmd(releaseDir, framework) {
     const pnpmExists = hasCommand('pnpm');
     const yarnExists = hasCommand('yarn');
 
+    // Laravel apps very often ship a package.json for their asset pipeline too,
+    // so composer only wins when the site is declared LARAVEL. Any JS install
+    // such an app needs is then driven by its explicit build_cmd.
+    if (framework === 'LARAVEL' && fs.existsSync(path.join(releaseDir, 'composer.json'))) {
+        return { cmd: 'composer install --no-interaction --no-dev --optimize-autoloader --prefer-dist', type: 'composer' };
+    }
     if (fs.existsSync(path.join(releaseDir, 'requirements.txt'))) {
         return { cmd: 'python3 -m venv .venv && .venv/bin/pip install -r requirements.txt', type: 'pip' };
     }
@@ -512,28 +632,33 @@ function getDefaultStartCmd(framework, port, pkgManager) {
         case 'NESTJS': return `node dist/main.js`;
         case 'EXPRESS': return `node dist/server.js`;
         case 'REACT_SPA': return null; // static, no process needed
+        case 'LARAVEL': return null;   // served by php-fpm, no process needed
+        case 'DOCKER': return null;    // managed by docker-manager, not PM2
         default: return pkgManager === 'pnpm' ? 'pnpm start' : 'npm start';
     }
 }
 
 
-function pruneReleases(releasesDir, keep, pushLog, activeReleaseId) {
+/**
+ * The release ids that should lose their files, oldest first.
+ *
+ * The release `current` now points to is excluded outright: a lexicographic
+ * sort doesn't guarantee it is among the newest (a retried or restored release
+ * carries an older id), so without this a prune could delete the files out
+ * from under the live site.
+ */
+function selectPrunableReleases(releasesDir, keep, activeReleaseId) {
     try {
-        // Exclude the release "current" now points to from deletion — a
-        // lexicographic sort doesn't guarantee it's among the newest (e.g.
-        // if a release was retried and re-created), so without this a prune
-        // could delete the files out from under the live site.
         const releases = fs
             .readdirSync(releasesDir)
             .filter((r) => r !== activeReleaseId)
+            .filter((r) => {
+                try { return fs.statSync(path.join(releasesDir, r)).isDirectory(); } catch { return false; }
+            })
             .sort();
-        const toDelete = releases.slice(0, Math.max(0, releases.length - keep));
-        for (const rel of toDelete) {
-            fs.rmSync(path.join(releasesDir, rel), { recursive: true, force: true });
-            pushLog(`🗑️  Pruned old release: ${rel}`);
-        }
+        return releases.slice(0, Math.max(0, releases.length - keep));
     } catch (e) {
-        pushLog(`⚠️  Could not prune releases: ${e.message}`, 'stderr');
+        return [];
     }
 }
 
