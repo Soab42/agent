@@ -35,7 +35,8 @@ fi
 # response over the WebSocket BEFORE the service restarts.
 echo "⚙️  Restarting service..."
 if command -v systemctl > /dev/null 2>&1; then
-    (sleep 3 && sudo systemctl restart proplay-agent) &
+    # Detached from our output: the agent waits for that to close before it answers.
+    (sleep 3 && sudo systemctl restart proplay-agent) > /dev/null 2>&1 < /dev/null &
     echo "✅ Success! Proplay Agent will restart in 3 seconds to apply updates."
 else
     echo "⚠️  systemctl not found, skipping service restart."

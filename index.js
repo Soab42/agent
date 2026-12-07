@@ -13,6 +13,7 @@ const { handleFileManager } = require('./filemanager');
 const { handleServices } = require('./services');
 const { handleSshLogins } = require('./ssh-logins');
 const { handleSystemUsers } = require('./system-users');
+const { handlePanelSshKey } = require('./panel-ssh-key');
 const { handleRedisConfig } = require('./redis-config');
 const { handleExec } = require('./exec');
 const { handleNginxUpdate, handleNginxGet, handleNginxSave } = require('./nginx-manager');
@@ -189,6 +190,9 @@ socket.on('task', async (task) => {
             case 'SYSTEM_USER_KEY_ADD':
             case 'SYSTEM_USER_KEY_REMOVE':
                 await handleSystemUsers(task, socket);
+                break;
+            case 'PANEL_SSH_KEY_ADD':
+                handlePanelSshKey(task, socket);
                 break;
             case 'REDIS_CONFIG_GET':
             case 'REDIS_CONFIG_SAVE':

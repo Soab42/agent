@@ -342,6 +342,13 @@ if sudo visudo -c -f "$TMP_SUDOERS" > /dev/null 2>&1; then
     sudo cp "$TMP_SUDOERS" "$SUDOERS_FILE"
     sudo chmod 0440 "$SUDOERS_FILE"
     echo "✅ Scoped sudoers rules installed at $SUDOERS_FILE"
+    # Rules of a user the agent ran as before. They define the same aliases, which
+    # makes every sudo print errors, and that user no longer needs them.
+    for old in /etc/sudoers.d/proplay-*; do
+        if [ "$old" != "$SUDOERS_FILE" ] && sudo grep -qxF "# Managed by Proplay agent install.sh — do not edit by hand." "$old" 2> /dev/null; then
+            sudo rm -f "$old"
+        fi
+    done
 else
     echo "❌ Generated sudoers file failed validation — not installing it (agent will have no sudo access; re-run with corrected paths)."
     sudo visudo -c -f "$TMP_SUDOERS" || true
