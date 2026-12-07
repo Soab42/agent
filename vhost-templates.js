@@ -73,6 +73,10 @@ function phpLocationBlocks(phpSock, fallbackArgs = '$query_string') {
     location ~ \\.php$ {
         include snippets/fastcgi-php.conf;
         fastcgi_pass unix:${phpSock};
+        # Resolve the \`current\` symlink on every request: php-fpm's opcache and
+        # realpath cache otherwise keep serving the previous release after a deploy.
+        fastcgi_param SCRIPT_FILENAME $realpath_root$fastcgi_script_name;
+        fastcgi_param DOCUMENT_ROOT $realpath_root;
     }
 
     location ~ /\\.ht {

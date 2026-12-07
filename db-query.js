@@ -1,4 +1,5 @@
 'use strict';
+const { mysqlConnectionOptions } = require('./mysql-connect');
 const { loadCreds } = require('./db-creds-manager');
 const { decrypt } = require('./crypto-utils');
 
@@ -32,7 +33,7 @@ async function executePgQuery(host, port, database, user, password, query, param
 async function executeMysqlQuery(host, port, database, user, password, query, params) {
     if (!mysql) throw new Error('MySQL driver (mysql2) not installed on agent');
 
-    const connection = await mysql.createConnection({ host, port, database, user, password });
+    const connection = await mysql.createConnection(mysqlConnectionOptions({ host, port, database, user, password }));
     try {
         // connection.execute() uses the prepared-statement protocol, which
         // rejects many admin/DDL statements (e.g. CREATE USER, GRANT). Use the

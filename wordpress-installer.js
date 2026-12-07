@@ -14,6 +14,7 @@
  * while it runs, then one {task_id, done: true, success, error?} message.
  */
 
+const { mysqlConnectionOptions } = require('./mysql-connect');
 const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
@@ -78,14 +79,14 @@ async function connectAdmin({ admin_credential_id, db_host, db_port }) {
         throw new Error(`Could not decrypt the selected database admin password: ${err.message}`);
     }
     try {
-        return await mysql.createConnection({
+        return await mysql.createConnection(mysqlConnectionOptions({
             host: db_host || 'localhost',
             port: db_port || 3306,
             user: cred.username,
             password,
             database: cred.dbName || undefined,
             connectTimeout: 10000,
-        });
+        }));
     } catch (err) {
         throw new Error(
             `Could not connect to MySQL/MariaDB with the selected admin connection (${err.message}). ` +

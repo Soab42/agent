@@ -1,5 +1,13 @@
 #!/bin/bash
 # Proplay Agent Installation Script
+#
+# The whole script is one function, called on the last line. It is usually run
+# as `curl ... | bash -s -- ...`, where bash reads the script itself from stdin:
+# without the function, any command that reads stdin (apt/dpkg maintainer
+# scripts, debconf) swallows the rest of the script, and bash exits 0 at the
+# end of input with the agent never installed. bash parses the function in full
+# before running any of it, so nothing is left on stdin to swallow.
+main() {
 
 set -e
 
@@ -56,6 +64,14 @@ if ! id -u "$AGENT_USER" >/dev/null 2>&1; then
     echo "👤 Creating user '$AGENT_USER'..."
     sudo useradd -m -s /bin/bash "$AGENT_USER"
     sudo usermod -aG sudo "$AGENT_USER"
+fi
+
+# nginx and php-fpm run as www-data and serve sites from ~/proplay/<site>, so
+# they must be able to pass through the agent user's home. Ubuntu creates homes
+# 0750; o+x allows traversal to known paths without listing the directory.
+AGENT_HOME="$(getent passwd "$AGENT_USER" | cut -d: -f6)"
+if [ -n "$AGENT_HOME" ] && [ -d "$AGENT_HOME" ]; then
+    sudo chmod o+x "$AGENT_HOME"
 fi
 
 # Grant sudo only for the specific operations the agent daemon actually
@@ -226,6 +242,15 @@ if ! command -v node > /dev/null 2>&1; then
     sudo apt-get install -y nodejs
 fi
 
+# 1b. The agent runs Node sites under PM2, and the default deploy scripts use
+# pnpm. Neither ships with Node.
+for tool in pm2 pnpm; do
+    if ! command -v "$tool" > /dev/null 2>&1; then
+        echo "⚙️ Installing $tool..."
+        sudo npm install -g "$tool"
+    fi
+done
+
 # 2. Setup Directory and Download Agent
 echo "📂 Downloading Agent..."
 sudo mkdir -p /opt/proplay-agent
@@ -260,6 +285,24 @@ EOF
 sudo chown -R "$AGENT_USER:$AGENT_USER" /opt/proplay-agent
 chmod 600 /opt/proplay-agent/.env
 
+# PM2 hosts the sites (Node apps, queue workers). Its daemon gets a systemd
+# unit of its own: spawned by the agent instead, it lives in the agent's
+# cgroup, so every agent restart or update killed every site, and nothing
+# brought them back. The unit also resurrects the saved process list on boot.
+PM2_BIN="$(command -v pm2)"
+PM2_UNIT="pm2-$AGENT_USER"
+echo "⚙️ Registering $PM2_UNIT service..."
+sudo env PATH="$PATH" "$PM2_BIN" startup systemd -u "$AGENT_USER" --hp "$AGENT_HOME" > /dev/null
+if ! sudo systemctl is-active --quiet "$PM2_UNIT"; then
+    # A daemon the agent already started would stay in the agent's cgroup:
+    # save its process list, stop it, and let the unit resurrect the list.
+    if sudo -u "$AGENT_USER" -H env PATH="$PATH" "$PM2_BIN" ping > /dev/null 2>&1; then
+        sudo -u "$AGENT_USER" -H env PATH="$PATH" "$PM2_BIN" save > /dev/null 2>&1 || true
+        sudo -u "$AGENT_USER" -H env PATH="$PATH" "$PM2_BIN" kill > /dev/null 2>&1 || true
+    fi
+    sudo systemctl start "$PM2_UNIT"
+fi
+
 # 4. Create Systemd Service
 echo "⚙️ Registering System Service..."
 
@@ -272,7 +315,8 @@ fi
 cat <<EOF | sudo tee /etc/systemd/system/proplay-agent.service > /dev/null
 [Unit]
 Description=Proplay Server Agent
-After=network.target
+After=network.target $PM2_UNIT.service
+Wants=$PM2_UNIT.service
 
 [Service]
 Type=simple
@@ -293,3 +337,6 @@ sudo systemctl enable proplay-agent
 sudo systemctl restart proplay-agent
 
 echo "✅ Proplay Agent installed and running successfully in the background!"
+}
+
+main "$@"

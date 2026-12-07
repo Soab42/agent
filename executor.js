@@ -8,6 +8,7 @@ const { generateNginxConfig } = require('./nginx');
 const { acquireFromUpload, acquireFromServerPath } = require('./artifact');
 const releaseStore = require('./release-store');
 const { planBuildSteps, defaultBuildCmd } = require('./build-plan');
+const { makeWebWritable } = require('./web-perms');
 
 const execFileAsync = promisify(execFile);
 
@@ -446,6 +447,14 @@ async function execDeploy(task, socket) {
 
         // --- Unified Finalization Flow ---
         const projectDirForFinal = payload.root_folder ? path.join(releaseDir, payload.root_folder) : releaseDir;
+
+        // php-fpm runs as the web group, not the agent user: Laravel must be able
+        // to write its caches, sessions and logs, or every request is a 500.
+        // Done before the switch so a failure leaves the previous release live.
+        if (framework === 'LARAVEL') {
+            const group = await makeWebWritable(projectDirForFinal, ['storage', 'bootstrap/cache'], pushLog);
+            if (group) pushLog(`🔐 storage and bootstrap/cache are writable by ${group}.`);
+        }
 
         // Step 7: Atomic switch of `current` symlink
         pushLog('🔄 Switching current symlink...');

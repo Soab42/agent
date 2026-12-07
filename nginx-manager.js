@@ -60,8 +60,17 @@ async function handleNginxSave(task, socket) {
         // so configPath (and the derived destination) is always a safe,
         // in-directory path before the privileged mv runs.
         const configPath = sanitizeFileName(`${site_name}.conf`, NGINX_CONF_DIR);
+        const previous = fs.existsSync(configPath) ? fs.readFileSync(configPath, 'utf8') : null;
         await sudoWriteConfig(configPath, content);
-        await testAndReload();
+        try {
+            await testAndReload();
+        } catch (err) {
+            // A config that fails `nginx -t` must not stay on disk: the next
+            // reload, for any site, would fail on it.
+            if (previous !== null) await sudoWriteConfig(configPath, previous);
+            else await run('sudo', ['rm', '-f', configPath]);
+            throw err;
+        }
         socket.emit('nginx:response', { task_id: task.task_id, success: true });
     } catch (err) {
         socket.emit('nginx:response', { task_id: task.task_id, error: err.message });

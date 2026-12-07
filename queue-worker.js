@@ -22,12 +22,20 @@ function runPm2(args, opts) {
     return execFileAsync('pm2', args, { maxBuffer: 10 * 1024 * 1024, ...opts });
 }
 
+/**
+ * The process array from `pm2 jlist` output. pm2 can print banner lines first,
+ * and they start with "[" too ("[PM2] Spawning PM2 daemon..."), so look for the
+ * line where the JSON array itself begins.
+ */
+function parseJlist(stdout) {
+    const m = /^\[\s*(?:\{|\])/m.exec(stdout);
+    return m ? JSON.parse(stdout.slice(m.index)) : [];
+}
+
 /** This worker's PM2 processes, from `pm2 jlist` (name prefix is the only link to the DB row). */
 async function listProcesses(workerId) {
     const { stdout } = await runPm2(['jlist']);
-    // pm2 can print banner noise before the JSON array.
-    const start = stdout.indexOf('[');
-    const all = start >= 0 ? JSON.parse(stdout.slice(start)) : [];
+    const all = parseJlist(stdout);
     const prefix = prefixFor(workerId);
     return all
         .filter((p) => typeof p.name === 'string' && p.name.startsWith(prefix))
@@ -171,4 +179,4 @@ async function handleQueueWorker(task, socket) {
     }
 }
 
-module.exports = { handleQueueWorker };
+module.exports = { handleQueueWorker, parseJlist };
