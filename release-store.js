@@ -280,8 +280,9 @@ function pruneDepCaches({ sharedDir, releasesDir, pushLog }) {
 /**
  * Archive a release that is about to lose its directory but cannot be rebuilt
  * from git (uploaded artifacts and server-path deploys have no commit to check
- * out). node_modules/vendor/.venv are excluded — they are reinstalled on
- * restore, and including them would defeat the point of archiving.
+ * out). node_modules/vendor/.venv and the built Go/Rust binary (.proplay)
+ * are excluded — they are reinstalled/rebuilt on restore, and including them
+ * would defeat the point of archiving.
  */
 async function archiveRelease({ sharedDir, releasesDir, releaseId, pushLog }) {
     assertSafeRef(releaseId, 'release_id');
@@ -297,7 +298,7 @@ async function archiveRelease({ sharedDir, releasesDir, releaseId, pushLog }) {
         await execFileAsync('tar', [
             '-czf', tmpPath,
             '--exclude=./node_modules', '--exclude=./vendor', '--exclude=./.venv',
-            '--exclude=./.git',
+            '--exclude=./.git', '--exclude=./.proplay', '--exclude=./target',
             '-C', releaseDir, '.',
         ], { maxBuffer: 8 * 1024 * 1024 });
         // Only publish the final name once tar exited 0, so a truncated archive

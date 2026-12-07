@@ -12,8 +12,11 @@ const SAFE_NAME_RE = /^[A-Za-z0-9_.-]+$/;
 
 function streamLogs(task, socket) {
     const { site_id, payload } = task;
-    const { site_name, source, domain } = payload; // source: 'app' | 'nginx' | 'pm2'
-    const pm2Name = site_name || site_id; // PM2 processes are registered under site_name
+    const { site_name, source, domain, port } = payload; // source: 'app' | 'nginx' | 'pm2' | 'docker'
+    // PM2 processes (and Docker containers) are registered as <site_name>-<port>
+    // (see pm2-manager.js); a bare site_name matches nothing.
+    const validPort = Number.isInteger(Number(port)) && Number(port) > 0 && Number(port) <= 65535;
+    const pm2Name = site_name && validPort ? `${site_name}-${Number(port)}` : (site_name || site_id);
 
     if (site_name && !SAFE_NAME_RE.test(site_name)) {
         console.error(`Invalid site_name for log stream: ${site_name}`);
@@ -37,6 +40,19 @@ function streamLogs(task, socket) {
     } else if (source === 'pm2') {
         // PM2 logs for the specific site - use site_name since PM2 processes are named after the site
         proc = spawn('pm2', ['logs', pm2Name, '--lines', '200', '--no-colors'], { shell: false });
+    } else if (source === 'docker') {
+        // A compose site's containers share a project label; a plain one is
+        // the container named like the PM2 process would be.
+        const { composeProjectName } = require('./docker-manager');
+        const project = composeProjectName(pm2Name);
+        proc = spawn('sh', ['-c',
+            // Both names are validated against SAFE_NAME_RE / normalised above,
+            // and passed as positional args — never interpolated into the script.
+            'if docker ps -aq --filter "label=com.docker.compose.project=$2" | grep -q .; then '
+            + 'exec docker compose -p "$2" logs -f --tail 200 --no-color; '
+            + 'else exec docker logs -f --tail 200 "$1"; fi',
+            'sh', pm2Name, project,
+        ], { shell: false });
     } else if (source === 'nginx') {
         const logFile = `/var/log/nginx/${domain || site_name}.access.log`;
         proc = spawn('tail', ['-f', '-n', '200', logFile], { shell: false });
@@ -55,7 +71,12 @@ function streamLogs(task, socket) {
     });
 
     proc.stderr.on('data', (data) => {
-        socket.emit('log:line', { siteId: site_id, message: data.toString().trim(), source: 'stderr' });
+        // `docker logs` replays the container's stderr on its own stderr —
+        // that is app output, not a streaming error, so keep it in the tab.
+        const lines = source === 'docker' ? data.toString().split('\n').filter(Boolean) : [data.toString().trim()];
+        for (const message of lines) {
+            socket.emit('log:line', { siteId: site_id, message, source: source === 'docker' ? 'docker' : 'stderr' });
+        }
     });
 
     proc.on('close', () => {

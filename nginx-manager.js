@@ -92,6 +92,14 @@ async function handleNginxUpdate(task, socket) {
             ? sanitizeFileName(`${site_name}.conf`, availableDir)
             : null;
 
+        // MCP sites: write the auth snippet the vhost includes (or a locked
+        // one if this task carried no auth settings) before nginx -t sees it.
+        let mcpAuthPath;
+        if (framework === 'MCP_SERVER') {
+            const { prepareMcpAuth } = require('./mcp');
+            mcpAuthPath = (await prepareMcpAuth(site_name, payload.mcp_auth || null)).path;
+        }
+
         const config = generateNginxConfig({
             site_name,
             framework,
@@ -101,7 +109,8 @@ async function handleNginxUpdate(task, socket) {
             root_folder,
             ssl_enabled: payload.ssl_enabled,
             redirects,
-            php_version: payload.php_version
+            php_version: payload.php_version,
+            mcp_auth_path: mcpAuthPath
         });
         console.log(`📄 Generated Nginx config (first 100 chars): ${config.substring(0, 100)}...`);
 

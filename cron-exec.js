@@ -1,5 +1,6 @@
 'use strict';
 const { exec } = require('child_process');
+const { buildPath } = require('./runtimes');
 
 const MAX_OUTPUT_CHARS = 64 * 1024;
 const TIMEOUT_MS = 10 * 60 * 1000;
@@ -28,9 +29,27 @@ function handleCronExec(task, socket) {
     const { command, cwd } = payload;
     if (!command) return respond(null, 'command is required');
 
+    // Extra variables the control plane sets for this site (e.g. a Docker
+    // site's COMPOSE_PROJECT_NAME). Plain NAME=string pairs only; PATH and
+    // loader variables are never taken from the payload.
+    const extraEnv = {};
+    for (const [key, value] of Object.entries(payload.env || {})) {
+        if (/^[A-Z_][A-Z0-9_]*$/.test(key) && typeof value === 'string'
+            && !['PATH', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'NODE_OPTIONS'].includes(key)) {
+            extraEnv[key] = value;
+        }
+    }
+
     exec(
         command,
-        { cwd: cwd || undefined, timeout: TIMEOUT_MS, maxBuffer: 1024 * 1024 * 10 },
+        {
+            cwd: cwd || undefined,
+            timeout: TIMEOUT_MS,
+            maxBuffer: 1024 * 1024 * 10,
+            // Toolchains the agent installed for Go/Rust sites live in its
+            // home dir, which the daemon's own PATH usually lacks.
+            env: { ...process.env, ...extraEnv, PATH: buildPath([], process.env.PATH) },
+        },
         (err, stdout, stderr) => {
             if (err && err.killed) {
                 return respond(null, `Command timed out after ${TIMEOUT_MS / 1000}s`);

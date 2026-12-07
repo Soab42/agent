@@ -4,10 +4,11 @@ const { execSync, execFile, spawn } = require('child_process');
 const { promisify } = require('util');
 const fs = require('fs');
 const path = require('path');
-const { generateNginxConfig } = require('./nginx');
+const { generateNginxConfig, carryOverVhost } = require('./nginx');
 const { acquireFromUpload, acquireFromServerPath } = require('./artifact');
 const releaseStore = require('./release-store');
 const { planBuildSteps, defaultBuildCmd } = require('./build-plan');
+const runtimes = require('./runtimes');
 const { makeWebWritable } = require('./web-perms');
 const { linkSharedStorage } = require('./laravel-storage');
 
@@ -199,6 +200,9 @@ async function execDeploy(task, socket) {
     const isGit = sourceType === 'GIT';
     const isStatic = !!payload.static_site || framework === 'STATIC';
     const isDocker = framework === 'DOCKER';
+    // Python (FastAPI/Django/Flask/…), Go and Rust: installed/built by
+    // runtimes.js inside the release, then run under PM2 like Node apps.
+    const runtime = runtimes.runtimeOf(framework);
     const phpVersion = payload.php_version;
     
     // Track duration and logs
@@ -236,6 +240,19 @@ async function execDeploy(task, socket) {
             pushLog(`🔨 Building (${plan.buildCmd})...`);
             await execCmd(plan.buildCmd, projectDir, pushLog, socket, deploy_id, site_id);
         }
+    };
+
+    const prepareNativeRuntime = (projectDir) => {
+        pushLog(`🧰 ${framework} site — preparing the ${runtime} runtime...`);
+        return runtimes.prepareRuntime({
+            framework,
+            projectDir,
+            sharedDir,
+            buildCmd: build_cmd,
+            startCmd: start_cmd,
+            instances: pm2Instances,
+            pushLog,
+        });
     };
 
     // LARAVEL: storage/ lives in shared/ so uploads, logs and sessions outlive
@@ -344,15 +361,20 @@ async function execDeploy(task, socket) {
                 await runStaticBuild();
             } else if (isDocker) {
                 pushLog('🐳 Docker site — install/build happens inside the image.');
+            } else if (runtime) {
+                await prepareNativeRuntime(projectDir);
             } else {
                 linkNpmrc(sharedDir, releaseDir, projectDir, pushLog);
-                await installDependencies({
+                const pkgManager = await installDependencies({
                     sharedDir, projectDir, framework, pushLog,
                     socket, deployId: deploy_id, siteId: site_id,
                 });
-                if (build_cmd) {
-                    pushLog(`🔨 Building (${build_cmd})...`);
-                    await execCmd(build_cmd, projectDir, pushLog, socket, deploy_id, site_id);
+                // MCP sites have no build command of their own: a TypeScript
+                // server still has to be compiled before it can start.
+                const build = build_cmd || (framework === 'MCP_SERVER' ? defaultBuildCmd(framework, pkgManager) : null);
+                if (build) {
+                    pushLog(`🔨 Building (${build})...`);
+                    await execCmd(build, projectDir, pushLog, socket, deploy_id, site_id);
                 }
             }
         } else if (payload.deploy_script) {
@@ -382,6 +404,13 @@ async function execDeploy(task, socket) {
             linkNpmrc(sharedDir, releaseDir, projectDir, pushLog);
             shareLaravelStorage(projectDir);
 
+            // Runtime sites install/build first, so the script can run
+            // follow-up steps against a ready app (migrations, collectstatic,
+            // …) with the venv / toolchains on PATH.
+            if (runtime) {
+                await prepareNativeRuntime(projectDir);
+            }
+
             const shellCmd = process.platform === 'win32' ? 'cmd /c deploy.bat' : 'bash deploy.sh';
             const scriptName = process.platform === 'win32' ? 'deploy.bat' : 'deploy.sh';
 
@@ -396,6 +425,10 @@ async function execDeploy(task, socket) {
 
             
             const deployEnv = {
+                // Venv active / toolchains on PATH for runtime sites, so an
+                // existing script's `pip install` lands in .venv instead of
+                // the system Python.
+                ...(runtime ? runtimes.buildEnv({ runtime, projectDir, sharedDir }) : {}),
                 PROPLAY_RELEASE_ID: release_id,
                 PROPLAY_RELEASE_DIR: releaseDir,
                 PROPLAY_PROJECT_DIR: projectDir, // Added project dir for completeness
@@ -434,6 +467,8 @@ async function execDeploy(task, socket) {
                 // Nginx serves the checkout as-is; an HTML-only repo has
                 // nothing to install and `npm install` would fail on it.
                 await runStaticBuild();
+            } else if (runtime) {
+                await prepareNativeRuntime(projectDir);
             } else {
                 // Docker sites install/build inside the image (the release dir
                 // is only the build context); everything else installs, then
@@ -480,8 +515,32 @@ async function execDeploy(task, socket) {
         // Step 8: Generate and reload Nginx config (only if it doesn't exist)
         pushLog('🌐 Checking Nginx configuration...');
         const finalNginxPath = path.join(NGINX_CONF_DIR, `${site_name}.conf`);
-        if (fs.existsSync(finalNginxPath)) {
+
+        // MCP sites: the bearer-auth snippet is rewritten on every deploy so
+        // it always matches the panel, even when the vhost itself is kept.
+        let mcpAuthPath;
+        if (framework === 'MCP_SERVER') {
+            const { prepareMcpAuth } = require('./mcp');
+            mcpAuthPath = (await prepareMcpAuth(site_name, payload.mcp_auth || null)).path;
+            const mode = payload.mcp_auth ? payload.mcp_auth.mode : 'locked';
+            pushLog(`🔐 MCP endpoint auth: ${mode === 'bearer' ? 'bearer token' : mode}.`);
+        }
+
+        // A vhost is normally kept, but not across a switch to or from
+        // MCP_SERVER: one would leave the endpoint open, the other would keep
+        // asking a normal site's visitors for a token.
+        const currentVhost = fs.existsSync(finalNginxPath) ? fs.readFileSync(finalNginxPath, 'utf8') : null;
+        const replaceVhost = currentVhost !== null && (mcpAuthPath
+            ? !currentVhost.includes(`include ${mcpAuthPath};`)
+            : currentVhost.includes('.mcp-auth;'));
+        if (replaceVhost) pushLog('🔐 The vhost does not match the MCP auth settings; regenerating it.');
+
+        if (currentVhost !== null && !replaceVhost) {
             pushLog(`⏩ Nginx configuration already exists at ${finalNginxPath}. Skipping overwrite.`);
+            if (mcpAuthPath) {
+                await runArgv(['sudo', 'nginx', '-t'], releaseDir, pushLog);
+                await runArgv(['sudo', 'systemctl', 'reload', 'nginx'], releaseDir, pushLog);
+            }
         } else {
             pushLog('✨ Generating new Nginx configuration...');
             const nginxConfig = generateNginxConfig({
@@ -491,8 +550,11 @@ async function execDeploy(task, socket) {
                 domain: payload.domain || site_name,
                 base_path: siteRoot,
                 root_folder: payload.root_folder,
-                ssl_enabled: payload.ssl_enabled,
-                php_version: phpVersion
+                // A deploy task has no SSL flag or redirects, so a replaced
+                // vhost takes them from the one it replaces.
+                ...(replaceVhost ? carryOverVhost(currentVhost) : { ssl_enabled: payload.ssl_enabled }),
+                php_version: phpVersion,
+                mcp_auth_path: mcpAuthPath
             });
             const tempNginxPath = path.join(releaseDir, `${site_name}.conf`);
             fs.writeFileSync(tempNginxPath, nginxConfig);
@@ -531,8 +593,21 @@ async function execDeploy(task, socket) {
                 start_cmd: start_cmd,
                 start_args: startArgs,
                 pm2_instances: pm2Instances,
-                project_dir: activeProjectDir
+                project_dir: activeProjectDir,
+                mcp_runtime: payload.mcp_runtime,
+                mcp_entry: payload.mcp_entry
             }, pushLog);
+            if (runtime || framework === 'MCP_SERVER') {
+                // The usual reason a new runtime site answers 502: the app
+                // binds a hard-coded port instead of $PORT. Say so here
+                // rather than leaving it to be discovered in the browser.
+                pushLog(`⏳ Waiting for the app to listen on 127.0.0.1:${port}...`);
+                if (await runtimes.waitForPort(port, 20000)) {
+                    pushLog(`✅ App is listening on port ${port}.`);
+                } else {
+                    pushLog(`⚠️  Nothing is listening on 127.0.0.1:${port} after 20s. Make sure the app binds to $PORT (${port}); check the PM2 logs for errors.`, 'stderr');
+                }
+            }
         }
 
         // Step 10: Prune old releases (never the one "current" now points to).
@@ -647,7 +722,13 @@ function getInstallCmd(releaseDir, framework) {
         return { cmd: 'composer install --no-interaction --no-dev --optimize-autoloader --prefer-dist', type: 'composer' };
     }
     if (fs.existsSync(path.join(releaseDir, 'requirements.txt'))) {
-        return { cmd: 'python3 -m venv .venv && .venv/bin/pip install -r requirements.txt', type: 'pip' };
+        return { cmd: require('./mcp').pipInstallCmd(), type: 'pip' };
+    }
+    // A pyproject.toml project (uv init, FastMCP's default layout). Without
+    // this it fell through to `npm install`, which can't install Python.
+    if (fs.existsSync(path.join(releaseDir, 'pyproject.toml'))) {
+        const { uvSyncCmd } = require('./mcp');
+        return { cmd: uvSyncCmd(fs.existsSync(path.join(releaseDir, 'uv.lock'))), type: 'uv' };
     }
     if (fs.existsSync(path.join(releaseDir, 'pnpm-lock.yaml')) && pnpmExists) {
         return { cmd: 'pnpm install --frozen-lockfile', type: 'pnpm' };
@@ -663,19 +744,6 @@ function getInstallCmd(releaseDir, framework) {
     if (pnpmExists) return { cmd: 'pnpm install', type: 'pnpm' };
     return { cmd: 'npm install', type: 'npm' };
 }
-
-function getDefaultStartCmd(framework, port, pkgManager) {
-    switch (framework) {
-        case 'NEXTJS': return `node node_modules/next/dist/bin/next start -p ${port}`;
-        case 'NESTJS': return `node dist/main.js`;
-        case 'EXPRESS': return `node dist/server.js`;
-        case 'REACT_SPA': return null; // static, no process needed
-        case 'LARAVEL': return null;   // served by php-fpm, no process needed
-        case 'DOCKER': return null;    // managed by docker-manager, not PM2
-        default: return pkgManager === 'pnpm' ? 'pnpm start' : 'npm start';
-    }
-}
-
 
 /**
  * The release ids that should lose their files, oldest first.

@@ -25,6 +25,15 @@ function run(cmd, args, opts = {}) {
  * Validate a config file name and resolve it under the given directory.
  * Rejects path traversal and shell metacharacters by charset restriction.
  */
+/**
+ * MCP bearer-auth snippets (see mcp.js) sit beside the vhosts but hold a
+ * token: never list them, and refuse every vhost action on them.
+ */
+const MCP_AUTH_SUFFIX = '.mcp-auth';
+function isReservedFile(name) {
+    return typeof name === 'string' && name.endsWith(MCP_AUTH_SUFFIX);
+}
+
 function sanitizeFileName(name, dir) {
     if (typeof name !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(name) || name.includes('..')) {
         throw new Error(`Invalid config file name: ${name}`);
@@ -137,6 +146,7 @@ async function listVhosts() {
     }
 
     for (const fileName of entries) {
+        if (isReservedFile(fileName)) continue;
         const filePath = path.join(layoutInfo.sourceDir, fileName);
         let stat;
         try {
@@ -152,7 +162,7 @@ async function listVhosts() {
     // Debian: also surface configs that only exist in sites-enabled (no sites-available copy)
     if (layoutInfo.layout === 'debian' && fs.existsSync(layoutInfo.enabledDir)) {
         for (const fileName of fs.readdirSync(layoutInfo.enabledDir)) {
-            if (vhosts.some(v => v.fileName === fileName)) continue;
+            if (isReservedFile(fileName) || vhosts.some(v => v.fileName === fileName)) continue;
             const filePath = path.join(layoutInfo.enabledDir, fileName);
             let stat;
             try {
@@ -425,6 +435,9 @@ async function handleVhost(task, socket) {
     };
 
     try {
+        if (isReservedFile(payload.file_name)) {
+            throw new Error('This file is managed by Proplay (MCP auth) and cannot be opened here.');
+        }
         switch (action) {
             case 'NGINX_VHOST_LIST':
                 respond(await listVhosts());
@@ -468,4 +481,4 @@ async function handleVhost(task, socket) {
     }
 }
 
-module.exports = { handleVhost, sanitizeFileName };
+module.exports = { handleVhost, sanitizeFileName, isReservedFile };

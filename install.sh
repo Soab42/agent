@@ -233,6 +233,15 @@ if getent group www-data > /dev/null 2>&1 && \
     sudo usermod -aG www-data "$AGENT_USER"
 fi
 
+# Docker sites are built and run by the agent itself (docker build/run/compose),
+# which needs the daemon socket. Without this every Docker deploy fails with
+# "permission denied ... docker.sock". Membership is root-equivalent, as any
+# Docker access is; it only applies when Docker is installed.
+if getent group docker > /dev/null 2>&1; then
+    echo "🐳 Adding '$AGENT_USER' to the docker group..."
+    sudo usermod -aG docker "$AGENT_USER"
+fi
+
 echo "📦 Setting up environment..."
 
 # 1. Install Node.js 22.x if not installed

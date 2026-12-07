@@ -27,6 +27,14 @@ function isValidId(value) {
 }
 
 /**
+ * A site name is usually its domain, so dots are allowed: without them the
+ * process and vhost of every domain-named site survived its deletion.
+ */
+function isValidSiteName(value) {
+    return typeof value === 'string' && /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(value) && !value.includes('..');
+}
+
+/**
  * Clean up all server-side resources for a site.
  */
 async function handleSiteDelete(task, socket) {
@@ -64,7 +72,7 @@ async function handleSiteDelete(task, socket) {
             }
         }
 
-        if (payload.port && isValidId(site_name)) {
+        if (payload.port && isValidSiteName(site_name)) {
             try {
                 const pmName = `${site_name}-${payload.port}`;
                 await execFileAsync('pm2', ['delete', pmName]);
@@ -77,7 +85,7 @@ async function handleSiteDelete(task, socket) {
 
         // 2. Delete Nginx config
         try {
-            if (!isValidId(site_name)) {
+            if (!isValidSiteName(site_name)) {
                 throw new Error(`Invalid site_name: ${site_name}`);
             }
             const configPath = path.join(NGINX_CONF_DIR, `${site_name}.conf`);
@@ -87,6 +95,9 @@ async function handleSiteDelete(task, socket) {
                 await execFileAsync('sudo', ['systemctl', 'reload', 'nginx']);
                 results.nginx = true;
             }
+            // The MCP token file goes last: a vhost still including it would
+            // fail `nginx -t` for every site on the server.
+            await require('./mcp').removeMcpAuth(site_name);
         } catch (e) {
             console.error(`Nginx: Failed to cleanup config for ${site_name}: ${e.message}`);
         }
@@ -188,7 +199,9 @@ async function handleSiteRestart(task, socket) {
                 start_cmd,
                 start_args,
                 pm2_instances,
-                project_dir: projectDir
+                project_dir: projectDir,
+                mcp_runtime: payload.mcp_runtime,
+                mcp_entry: payload.mcp_entry
             }, pushLog);
         }
 
@@ -204,4 +217,4 @@ async function handleSiteRestart(task, socket) {
     }
 }
 
-module.exports = { handleSiteDelete, handleSiteRestart };
+module.exports = { handleSiteDelete, handleSiteRestart, isValidSiteName };

@@ -52,8 +52,15 @@ function validateNginxInputs({ site_name, port, domain, base_path, root_folder, 
     }
 }
 
-function generateNginxConfig({ site_name, framework, port, domain, base_path, root_folder, ssl_enabled, redirects = [], php_version }) {
+function generateNginxConfig({ site_name, framework, port, domain, base_path, root_folder, ssl_enabled, redirects = [], php_version, mcp_auth_path }) {
     validateNginxInputs({ site_name, port, domain, base_path, root_folder, redirects, php_version });
+    if (framework === 'MCP_SERVER') {
+        // The auth snippet (mcp.js) is the whole point of this branch: an MCP
+        // vhost without it would be an open tool endpoint, so refuse to render.
+        if (!mcp_auth_path || !path.isAbsolute(mcp_auth_path) || /[;{}\s'"]/.test(mcp_auth_path)) {
+            throw new Error(`MCP_SERVER vhost needs a valid auth snippet path, got: ${mcp_auth_path}`);
+        }
+    }
 
     let redirectRules = '';
 
@@ -169,6 +176,40 @@ ${phpLocationBlocks(resolvePhpSock(php_version))}
     gzip_types text/plain text/css application/json application/javascript text/xml application/xml;
 }
 `;
+    } else if (framework === 'MCP_SERVER') {
+        // Streamable HTTP: JSON-RPC over POST, answered as JSON or as an SSE
+        // stream, plus an optional long-lived GET stream. Buffering is off so
+        // progress events are never held back by nginx (the MCP spec asks
+        // proxies not to buffer), and the timeouts outlast a long tool call.
+        // Every request passes the bearer check in the included snippet first.
+        mainConfig = `server {
+${sslConfig}
+    server_name ${domain || '_'};
+
+    access_log /var/log/nginx/${site_name}.access.log;
+    error_log /var/log/nginx/${site_name}.error.log;
+
+${redirectRules}
+    location / {
+        include ${mcp_auth_path};
+
+        proxy_pass http://127.0.0.1:${port};
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection 'upgrade';
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_cache_bypass $http_upgrade;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+}
+`;
     } else {
         mainConfig = `server {
 ${sslConfig}
@@ -197,4 +238,13 @@ ${redirectRules}
     return httpRedirect + mainConfig;
 }
 
-module.exports = { generateNginxConfig };
+/** The SSL state and redirects of a generated vhost, so a regenerated one keeps them. */
+function carryOverVhost(conf) {
+    return {
+        ssl_enabled: /^\s*listen\s+[^;]*\b443\b[^;]*\bssl\b/m.test(conf),
+        redirects: [...conf.matchAll(/^\s*rewrite\s+(\S+)\s+(\S+)\s+(permanent|redirect);/gm)]
+            .map(([, from, to, kind]) => ({ from, to, type: kind === 'permanent' ? 301 : 302 })),
+    };
+}
+
+module.exports = { generateNginxConfig, carryOverVhost };

@@ -130,6 +130,9 @@ socket.on('task', async (task) => {
             case 'NGINX_UPDATE':
                 await handleNginxUpdate(task, socket);
                 break;
+            case 'MCP_AUTH_SET':
+                await require('./mcp').handleMcpAuthSet(task, socket);
+                break;
             case 'NGINX_GET':
                 await handleNginxGet(task, socket);
                 break;

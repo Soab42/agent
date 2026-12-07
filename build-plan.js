@@ -59,6 +59,12 @@ function defaultBuildCmd(framework, pkgManager) {
     if (['NEXTJS', 'NESTJS', 'REACT_SPA'].includes(framework)) {
         return pkgManager === 'pnpm' ? 'pnpm build' : 'npm run build';
     }
+    if (framework === 'MCP_SERVER') {
+        // Python (pip/uv) has no build step; a TS server usually compiles.
+        if (pkgManager === 'pnpm') return 'pnpm run --if-present build';
+        if (pkgManager === 'npm' || pkgManager === 'yarn') return 'npm run build --if-present';
+        return null;
+    }
     if (framework === 'LARAVEL') {
         // Laravel's "build" is the artisan warm-up. migrate runs first so
         // the cached config can't outlive a schema it doesn't match.
