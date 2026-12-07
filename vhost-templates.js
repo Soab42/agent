@@ -37,13 +37,13 @@ ${logLines(name)}
 `;
 }
 
-function proxyTemplate({ name, domains, port }) {
+function proxyTemplate({ name, domains, port, maxBodySize }) {
     return `server {
     listen 80;
     server_name ${domains.join(' ')};
 
 ${logLines(name)}
-
+${maxBodySize ? `\n    client_max_body_size ${maxBodySize};\n` : ''}
     location / {
         proxy_pass http://127.0.0.1:${port};
         proxy_http_version 1.1;
@@ -65,9 +65,9 @@ ${logLines(name)}
  * the deploy-layout generator in nginx.js — kept in one place so the two
  * Laravel paths (standalone vhost vs deployed Site) can't drift apart.
  */
-function phpLocationBlocks(phpSock) {
+function phpLocationBlocks(phpSock, fallbackArgs = '$query_string') {
     return `    location / {
-        try_files $uri $uri/ /index.php?$query_string;
+        try_files $uri $uri/ /index.php?${fallbackArgs};
     }
 
     location ~ \\.php$ {
@@ -96,6 +96,36 @@ ${phpLocationBlocks(phpSock)}
 }
 
 /**
+ * WordPress is served by php-fpm straight out of the release root (there is no
+ * public/ subdir). Same PHP bits as Laravel, with WordPress's `$args` fallback,
+ * plus a block that stops PHP in uploads/ from running — the usual way a
+ * compromised plugin turns an upload into a shell.
+ */
+function wordpressTemplate({ name, domains, docRoot, phpSock }) {
+    return `server {
+    listen 80;
+    server_name ${domains.join(' ')};
+
+${logLines(name)}
+
+    root ${docRoot};
+    index index.php index.html;
+
+    client_max_body_size 64M;
+
+    location ~* /uploads/.*\\.php$ {
+        deny all;
+    }
+
+${phpLocationBlocks(phpSock, '$args')}
+
+    gzip on;
+    gzip_types text/plain text/css application/json application/javascript text/xml application/xml image/svg+xml;
+}
+`;
+}
+
+/**
  * Find a PHP-FPM unix socket. Uses the requested version if given,
  * otherwise picks the highest installed version.
  */
@@ -119,7 +149,7 @@ function resolvePhpSock(phpVersion) {
     return `/run/php/${candidates[0]}`;
 }
 
-const TEMPLATE_KEYS = ['REACT_SPA', 'STATIC', 'NEXTJS', 'EXPRESS', 'FASTAPI', 'LARAVEL'];
+const TEMPLATE_KEYS = ['REACT_SPA', 'STATIC', 'NEXTJS', 'EXPRESS', 'FASTAPI', 'LARAVEL', 'WORDPRESS'];
 
 /**
  * Render a vhost config for the given template.
@@ -142,9 +172,18 @@ function renderVhostTemplate(template, { name, domains, port, docRoot, phpVersio
         case 'FASTAPI':
             if (!port) throw new Error(`port is required for ${template}`);
             return proxyTemplate({ name, domains, port });
+        // Used by the 1-click n8n installer only, so it is not in TEMPLATE_KEYS
+        // (the server Nginx page's choices). 16M matches n8n's default
+        // N8N_PAYLOAD_SIZE_MAX, so webhooks and form uploads are not cut at nginx's 1M.
+        case 'N8N':
+            if (!port) throw new Error('port is required for N8N');
+            return proxyTemplate({ name, domains, port, maxBodySize: '16M' });
         case 'LARAVEL':
             if (!docRoot) throw new Error('docRoot is required for LARAVEL');
             return laravelTemplate({ name, domains, docRoot, phpSock: resolvePhpSock(phpVersion) });
+        case 'WORDPRESS':
+            if (!docRoot) throw new Error('docRoot is required for WORDPRESS');
+            return wordpressTemplate({ name, domains, docRoot, phpSock: resolvePhpSock(phpVersion) });
         default:
             throw new Error(`Unknown template: ${template}. Valid: ${TEMPLATE_KEYS.join(', ')}`);
     }

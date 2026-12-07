@@ -11,6 +11,15 @@ GIT_TOKEN=""
 ENCRYPTION_KEY=""
 AGENT_USER="$USER" # Default to current user
 
+# Optional stack provisioning (Custom servers). Without --provision none of
+# this runs and the script behaves exactly as before.
+PROVISION=0
+SERVER_TYPE="web"
+PHP_VERSION=""
+NODE_VERSION=""
+DB_ENGINE=""
+INSTALL_REDIS=0
+
 # Parse arguments
 while [[ "$#" -gt 0 ]]; do
     case $1 in
@@ -19,6 +28,12 @@ while [[ "$#" -gt 0 ]]; do
         --git-token) GIT_TOKEN="$2"; shift ;;
         --encryption-key) ENCRYPTION_KEY="$2"; shift ;;
         --user) AGENT_USER="$2"; shift ;;
+        --provision) PROVISION=1 ;;
+        --server-type) SERVER_TYPE="$2"; shift ;;
+        --php) PHP_VERSION="$2"; shift ;;
+        --node) NODE_VERSION="$2"; shift ;;
+        --db) DB_ENGINE="$2"; shift ;;
+        --redis) INSTALL_REDIS=1 ;;
         *) echo "Unknown parameter passed: $1"; exit 1 ;;
     esac
     shift
@@ -27,6 +42,13 @@ done
 if [ -z "$TOKEN" ] || [ -z "$CONTROL_PLANE" ]; then
     echo "❌ Missing required arguments: --token or --control-plane"
     exit 1
+fi
+
+if [ "$PROVISION" -eq 1 ]; then
+    case "$SERVER_TYPE" in web|database|worker) ;; *) echo "❌ Invalid --server-type '$SERVER_TYPE' (web|database|worker)"; exit 1 ;; esac
+    case "$DB_ENGINE" in ""|mysql|mariadb|postgresql) ;; *) echo "❌ Invalid --db '$DB_ENGINE' (mysql|mariadb|postgresql)"; exit 1 ;; esac
+    case "$PHP_VERSION" in ""|8.1|8.2|8.3|8.4) ;; *) echo "❌ Invalid --php '$PHP_VERSION' (8.1-8.4)"; exit 1 ;; esac
+    case "$NODE_VERSION" in ""|[0-9]*) ;; *) echo "❌ Invalid --node '$NODE_VERSION'"; exit 1 ;; esac
 fi
 
 # Create user if it doesn't exist
@@ -53,16 +75,24 @@ APT_GET_BIN="$(command -v apt-get || echo /usr/bin/apt-get)"
 SHUTDOWN_BIN="$(command -v shutdown || echo /sbin/shutdown)"
 UFW_BIN="$(command -v ufw || echo /usr/sbin/ufw)"
 FUSER_BIN="$(command -v fuser || echo /usr/bin/fuser)"
+DOCKER_BIN="$(command -v docker || echo /usr/bin/docker)"
 
+# Name matters: sudo applies the LAST matching rule and reads sudoers.d in
+# lexical order. Panel SSH provisioning also installs
+# /etc/sudoers.d/proplay-admin ("proplay ALL=(ALL:ALL) ALL", password
+# required) for the same user; "proplay-proplay" sorts after it, so these
+# NOPASSWD rules win for the commands below and the agent never blocks on a
+# password prompt.
 SUDOERS_FILE="/etc/sudoers.d/proplay-$AGENT_USER"
 SUDOERS_CONTENT="# Managed by Proplay agent install.sh — do not edit by hand.
 Cmnd_Alias PROPLAY_SYSTEMCTL = $SYSTEMCTL_BIN start *, $SYSTEMCTL_BIN stop *, $SYSTEMCTL_BIN restart *, $SYSTEMCTL_BIN reload *, $SYSTEMCTL_BIN enable *, $SYSTEMCTL_BIN disable *, $SYSTEMCTL_BIN daemon-reload, $SYSTEMCTL_BIN show *
-Cmnd_Alias PROPLAY_NGINX = $NGINX_BIN -t, $MV_BIN * /etc/nginx/sites-enabled/*, $MV_BIN * /etc/nginx/sites-available/*, $RM_BIN -f /etc/nginx/sites-enabled/*, $RM_BIN /etc/nginx/sites-enabled/*, $RM_BIN -f /etc/nginx/sites-available/*, $LN_BIN -sf /etc/nginx/sites-available/* /etc/nginx/sites-enabled/*
+Cmnd_Alias PROPLAY_NGINX = $NGINX_BIN -t, $MV_BIN * /etc/nginx/sites-enabled/*, $MV_BIN * /etc/nginx/sites-available/*, $MV_BIN * /etc/nginx/conf.d/*, $RM_BIN -f /etc/nginx/sites-enabled/*, $RM_BIN /etc/nginx/sites-enabled/*, $RM_BIN -f /etc/nginx/sites-available/*, $RM_BIN -f /etc/nginx/conf.d/*, $LN_BIN -sf /etc/nginx/sites-available/* /etc/nginx/sites-enabled/*
 Cmnd_Alias PROPLAY_CERTBOT = $CERTBOT_BIN *
 Cmnd_Alias PROPLAY_APT = $APT_GET_BIN update, $APT_GET_BIN update -y, $APT_GET_BIN upgrade -y, $APT_GET_BIN install -y *
 Cmnd_Alias PROPLAY_MISC = $SHUTDOWN_BIN -r +0, $UFW_BIN status verbose, $FUSER_BIN /var/lib/dpkg/lock-frontend
+Cmnd_Alias PROPLAY_DOCKER = $DOCKER_BIN ps -a --format *, $DOCKER_BIN system prune -f
 
-$AGENT_USER ALL=(root) NOPASSWD: PROPLAY_SYSTEMCTL, PROPLAY_NGINX, PROPLAY_CERTBOT, PROPLAY_APT, PROPLAY_MISC
+$AGENT_USER ALL=(root) NOPASSWD: PROPLAY_SYSTEMCTL, PROPLAY_NGINX, PROPLAY_CERTBOT, PROPLAY_APT, PROPLAY_MISC, PROPLAY_DOCKER
 "
 
 TMP_SUDOERS="$(mktemp)"
@@ -76,6 +106,116 @@ else
     sudo visudo -c -f "$TMP_SUDOERS" || true
 fi
 rm -f "$TMP_SUDOERS"
+
+# 0. Provision the requested stack (Custom servers only). Runs before the
+# agent so a failed stack install stops here rather than leaving a half-set-up
+# agent behind. Every step checks first, so re-running is safe.
+if [ "$PROVISION" -eq 1 ]; then
+    . /etc/os-release 2>/dev/null || true
+    case "${ID:-}:${VERSION_ID:-}" in
+        ubuntu:22.04|ubuntu:24.04) OS_FAMILY="ubuntu" ;;
+        debian:12) OS_FAMILY="debian" ;;
+        *)
+            echo "❌ Unsupported OS '${PRETTY_NAME:-unknown}'. --provision supports Ubuntu 22.04/24.04 and Debian 12."
+            exit 1
+            ;;
+    esac
+    export DEBIAN_FRONTEND=noninteractive
+    echo "🧱 Provisioning $SERVER_TYPE server stack on ${PRETTY_NAME}..."
+
+    pkg_installed() { dpkg -s "$1" > /dev/null 2>&1; }
+    apt_install() { sudo apt-get install -y "$@"; }
+
+    sudo apt-get update -y
+    apt_install ca-certificates curl gnupg lsb-release
+
+    if [ "$SERVER_TYPE" = "web" ] && ! pkg_installed nginx; then
+        echo "⚙️ Installing nginx..."
+        apt_install nginx
+        sudo systemctl enable --now nginx
+    fi
+
+    if [ -n "$PHP_VERSION" ] && [ "$SERVER_TYPE" != "database" ] && ! pkg_installed "php${PHP_VERSION}-fpm"; then
+        echo "⚙️ Installing PHP $PHP_VERSION..."
+        if [ "$OS_FAMILY" = "ubuntu" ]; then
+            apt_install software-properties-common
+            sudo add-apt-repository -y ppa:ondrej/php
+        else
+            sudo curl -fsSL https://packages.sury.org/php/apt.gpg -o /usr/share/keyrings/deb.sury.org-php.gpg
+            echo "deb [signed-by=/usr/share/keyrings/deb.sury.org-php.gpg] https://packages.sury.org/php/ $VERSION_CODENAME main" \
+                | sudo tee /etc/apt/sources.list.d/php.list > /dev/null
+        fi
+        sudo apt-get update -y
+        apt_install "php${PHP_VERSION}-fpm" "php${PHP_VERSION}-cli" "php${PHP_VERSION}-mysql" \
+            "php${PHP_VERSION}-pgsql" "php${PHP_VERSION}-mbstring" "php${PHP_VERSION}-xml" \
+            "php${PHP_VERSION}-curl" "php${PHP_VERSION}-zip" "php${PHP_VERSION}-bcmath" \
+            "php${PHP_VERSION}-intl" "php${PHP_VERSION}-gd" "php${PHP_VERSION}-redis"
+        sudo systemctl enable --now "php${PHP_VERSION}-fpm"
+    fi
+
+    if [ -n "$PHP_VERSION" ] && [ "$SERVER_TYPE" != "database" ] && ! command -v composer > /dev/null 2>&1; then
+        echo "⚙️ Installing Composer..."
+        EXPECTED_SIG="$(curl -fsSL https://composer.github.io/installer.sig)"
+        curl -fsSL https://getcomposer.org/installer -o /tmp/composer-setup.php
+        ACTUAL_SIG="$(php -r "echo hash_file('sha384', '/tmp/composer-setup.php');")"
+        if [ "$EXPECTED_SIG" != "$ACTUAL_SIG" ]; then
+            rm -f /tmp/composer-setup.php
+            echo "❌ Composer installer checksum mismatch"
+            exit 1
+        fi
+        sudo php /tmp/composer-setup.php --quiet --install-dir=/usr/local/bin --filename=composer
+        rm -f /tmp/composer-setup.php
+    fi
+
+    # Install the requested Node major unless that major is already present.
+    if [ -n "$NODE_VERSION" ] && [ "$SERVER_TYPE" != "database" ]; then
+        CURRENT_NODE_MAJOR="$(node -v 2>/dev/null | sed 's/^v//; s/\..*//' || true)"
+        if [ "$CURRENT_NODE_MAJOR" != "$NODE_VERSION" ]; then
+            echo "⚙️ Installing Node.js $NODE_VERSION..."
+            curl -fsSL "https://deb.nodesource.com/setup_${NODE_VERSION}.x" | sudo -E bash -
+            apt_install nodejs
+        fi
+    fi
+
+    if [ -n "$DB_ENGINE" ] && [ "$SERVER_TYPE" != "worker" ]; then
+        case "$DB_ENGINE" in
+            mysql)
+                DB_PKG="mysql-server"; DB_SERVICE="mysql"
+                # MySQL 8.4 LTS ships in Ubuntu 24.04 only; elsewhere use the distro default.
+                ;;
+            mariadb) DB_PKG="mariadb-server"; DB_SERVICE="mariadb" ;;
+            postgresql) DB_PKG="postgresql"; DB_SERVICE="postgresql" ;;
+        esac
+        if [ "$DB_ENGINE" = "mysql" ] && [ "$OS_FAMILY" = "debian" ]; then
+            # Debian 12 has no mysql-server package; MariaDB is the drop-in.
+            echo "❌ MySQL is not packaged for Debian 12. Choose MariaDB or PostgreSQL."
+            exit 1
+        fi
+        if ! pkg_installed "$DB_PKG"; then
+            echo "⚙️ Installing $DB_ENGINE..."
+            apt_install "$DB_PKG"
+        fi
+        sudo systemctl enable --now "$DB_SERVICE"
+    fi
+
+    if [ "$INSTALL_REDIS" -eq 1 ] && ! pkg_installed redis-server; then
+        echo "⚙️ Installing Redis..."
+        apt_install redis-server
+        sudo systemctl enable --now redis-server
+    fi
+
+    echo "✅ Stack provisioned"
+fi
+
+# The WordPress installer hands wp-config.php/wp-content to php-fpm's group with
+# a plain `chgrp`, which only works for a file owner who belongs to that group.
+# (Not a sudoers rule: path wildcards there can be abused with extra arguments.)
+# Runs here, as the installing user, once nginx/php exist; usermod -aG is idempotent.
+if getent group www-data > /dev/null 2>&1 && \
+   { command -v nginx > /dev/null 2>&1 || compgen -G "/usr/sbin/php-fpm*" > /dev/null 2>&1 || [ "$PROVISION" -eq 1 ]; }; then
+    echo "👥 Adding '$AGENT_USER' to the www-data group..."
+    sudo usermod -aG www-data "$AGENT_USER"
+fi
 
 echo "📦 Setting up environment..."
 
@@ -113,6 +253,12 @@ CONTROL_PLANE_URL=$CONTROL_PLANE
 AGENT_TOKEN=$TOKEN
 ENCRYPTION_KEY=$ENCRYPTION_KEY
 EOF
+
+# When run as root (e.g. by the panel's SSH provisioning) the clone, npm
+# install and .env above are root-owned; hand them to the agent user so
+# update.sh (git pull as that user) and the service itself can use them.
+sudo chown -R "$AGENT_USER:$AGENT_USER" /opt/proplay-agent
+chmod 600 /opt/proplay-agent/.env
 
 # 4. Create Systemd Service
 echo "⚙️ Registering System Service..."

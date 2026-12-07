@@ -103,9 +103,45 @@ ${sslConfig}
     index index.html;
 
 ${redirectRules}
+    # The release root holds the agent's .env/.npmrc symlinks (and a git
+    # worktree's .git file); for a STATIC site that root *is* the docroot,
+    # so dotfiles must never be served. ACME challenges stay reachable.
+    location ~ /\\.(?!well-known/) {
+        deny all;
+    }
+
     location / {
         try_files $uri $uri/ /index.html;
     }
+
+    gzip on;
+    gzip_types text/plain text/css application/json application/javascript text/xml application/xml;
+}
+`;
+    } else if (framework === 'WORDPRESS') {
+        // Same as the installer's vhost (vhost-templates.js), re-rendered here
+        // so issuing SSL keeps serving WordPress instead of proxying to a port
+        // nothing listens on. The release root is the docroot.
+        const relFolder = root_folder ? path.join('current', root_folder) : 'current';
+        const appRoot = base_path ? path.join(base_path, relFolder) : `/var/www/${site_name}/${relFolder}`;
+        mainConfig = `server {
+${sslConfig}
+    server_name ${domain || '_'};
+
+    access_log /var/log/nginx/${site_name}.access.log;
+    error_log /var/log/nginx/${site_name}.error.log;
+
+    root ${appRoot};
+    index index.php index.html;
+
+    client_max_body_size 64M;
+
+    location ~* /uploads/.*\\.php$ {
+        deny all;
+    }
+
+${redirectRules}
+${phpLocationBlocks(resolvePhpSock(php_version), '$args')}
 
     gzip on;
     gzip_types text/plain text/css application/json application/javascript text/xml application/xml;

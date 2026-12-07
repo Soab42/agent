@@ -169,6 +169,16 @@ async function handleSiteRestart(task, socket) {
             pushLog('🔄 Reloading PHP-FPM...');
             await execFileAsync('sudo', ['systemctl', 'reload', phpFpmUnit(payload.php_version)])
                 .catch((e) => pushLog(`⚠️  PHP-FPM reload failed: ${e.message}`, 'stderr'));
+        } else if (framework === 'STATIC') {
+            // Nginx serves the files straight from current/ — there is no
+            // process, and falling through to PM2 would start `npm start`
+            // inside a folder of HTML.
+            pushLog('⏩ Static site is served directly by Nginx — no process to restart.');
+        } else if (framework === 'WORDPRESS') {
+            // Pure php-fpm, no Node process: reloading the pool is the restart.
+            pushLog('🔄 Reloading PHP-FPM...');
+            await execFileAsync('sudo', ['systemctl', 'reload', phpFpmUnit(payload.php_version)])
+                .catch((e) => pushLog(`⚠️  PHP-FPM reload failed: ${e.message}`, 'stderr'));
         } else {
             await startOrRestartPM2({
                 site_id,

@@ -19,7 +19,10 @@ const { handleDbCreds } = require('./db-creds-manager');
 const { handleDbQuery } = require('./db-query');
 const { handleDbBackup } = require('./db-backup');
 const { handleCronExec } = require('./cron-exec');
+const { handleQueueWorker } = require('./queue-worker');
 const { handleSiteGc } = require('./gc');
+const { handleWordpressInstall } = require('./wordpress-installer');
+const { handleN8nInstall, handleN8nUpdate } = require('./n8n-installer');
 
 
 const CONTROL_PLANE_URL = process.env.CONTROL_PLANE_URL || 'http://localhost:3001';
@@ -191,11 +194,27 @@ socket.on('task', async (task) => {
             case 'CRON_RUN_COMMAND':
                 handleCronExec(task, socket);
                 break;
+            case 'QUEUE_WORKER_START':
+            case 'QUEUE_WORKER_STOP':
+            case 'QUEUE_WORKER_RESTART':
+            case 'QUEUE_WORKER_DELETE':
+            case 'QUEUE_WORKER_STATUS':
+                await handleQueueWorker(task, socket);
+                break;
             case 'SITE_DELETE':
                 await handleSiteDelete(task, socket);
                 break;
             case 'SITE_RESTART':
                 await handleSiteRestart(task, socket);
+                break;
+            case 'WORDPRESS_INSTALL':
+                await handleWordpressInstall(task, socket);
+                break;
+            case 'N8N_INSTALL':
+                await handleN8nInstall(task, socket);
+                break;
+            case 'N8N_UPDATE':
+                await handleN8nUpdate(task, socket);
                 break;
             default:
                 console.warn(`Unknown action: ${task.action}`);

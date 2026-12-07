@@ -12,6 +12,16 @@ const execFileAsync = promisify(execFile);
 // paths, so they are shape-checked before use as well.
 const SAFE_NAME_RE = /^[A-Za-z0-9_.-]+$/;
 
+/**
+ * Compose only accepts lowercase letters, digits, `-` and `_` in a project name
+ * and rejects anything else, but site names are usually domains
+ * ("app.example.com"). Plain containers keep the original name; only the
+ * compose project is normalised, the same way in every function here.
+ */
+function composeProjectName(name) {
+    return name.toLowerCase().replace(/[^a-z0-9_-]/g, '-').replace(/^[^a-z0-9]+/, '') || 'site';
+}
+
 async function runDocker(args, opts, pushLog) {
     if (pushLog) pushLog(`$ docker ${args.join(' ')}`);
     const { stdout, stderr } = await execFileAsync('docker', args, { maxBuffer: 10 * 1024 * 1024, ...opts });
@@ -66,7 +76,7 @@ async function startOrRestartContainer(payload, pushLog) {
         // -p keeps each site's compose project isolated from every other site
         // on the box. PORT is exported so the compose file can publish it.
         const opts = { cwd: project_dir, env: { ...process.env, PORT: String(hostPort) } };
-        const base = ['compose', '-p', name, '-f', composeFile];
+        const base = ['compose', '-p', composeProjectName(name), '-f', composeFile];
         try {
             await runDocker([...base, 'down', '--remove-orphans'], opts, pushLog);
         } catch (e) {
@@ -114,7 +124,7 @@ async function removeContainer(payload, pushLog) {
     const name = site_name ? `${site_name}-${port}` : String(site_id);
     if (!SAFE_NAME_RE.test(name)) return;
     try {
-        await runDocker(['compose', '-p', name, 'down', '--remove-orphans'], {}, pushLog);
+        await runDocker(['compose', '-p', composeProjectName(name), 'down', '--remove-orphans'], {}, pushLog);
     } catch (e) { /* not a compose site */ }
     try {
         await runDocker(['rm', '-f', name], {}, pushLog);
@@ -146,4 +156,4 @@ async function containerStatus(payload, pushLog) {
     return { name, running: state === 'running', state: state || 'missing', status, ports, image, logs };
 }
 
-module.exports = { startOrRestartContainer, removeContainer, containerStatus };
+module.exports = { startOrRestartContainer, removeContainer, containerStatus, composeProjectName, runDocker };

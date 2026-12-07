@@ -7,6 +7,7 @@ const path = require('path');
 const { generateNginxConfig } = require('./nginx');
 const { acquireFromUpload, acquireFromServerPath } = require('./artifact');
 const releaseStore = require('./release-store');
+const { planBuildSteps, defaultBuildCmd } = require('./build-plan');
 
 const execFileAsync = promisify(execFile);
 
@@ -215,6 +216,26 @@ async function execDeploy(task, socket) {
     const releaseDir = path.join(releasesDir, release_id);
     const currentLink = path.join(siteRoot, 'current');
 
+    // STATIC sites: no install/build unless a build command is configured
+    // (static site generators), and install only when there is a package.json.
+    const runStaticBuild = async () => {
+        const projectDir = payload.root_folder ? path.join(releaseDir, payload.root_folder) : releaseDir;
+        const hasPackageJson = fs.existsSync(path.join(projectDir, 'package.json'));
+        const plan = planBuildSteps({ isStatic: true, isDocker: false, buildCmd: build_cmd, hasPackageJson });
+        pushLog(plan.note);
+        if (plan.install) {
+            linkNpmrc(sharedDir, releaseDir, projectDir, pushLog);
+            await installDependencies({
+                sharedDir, projectDir, framework, pushLog,
+                socket, deployId: deploy_id, siteId: site_id,
+            });
+        }
+        if (plan.buildCmd) {
+            pushLog(`🔨 Building (${plan.buildCmd})...`);
+            await execCmd(plan.buildCmd, projectDir, pushLog, socket, deploy_id, site_id);
+        }
+    };
+
     try {
         // Validate once up front — these three values flow into shell
         // commands, file paths, nginx config filenames, and PM2 process
@@ -306,7 +327,7 @@ async function execDeploy(task, socket) {
             }
 
             if (isStatic) {
-                pushLog('🌐 Static site — skipping install/build.');
+                await runStaticBuild();
             } else if (isDocker) {
                 pushLog('🐳 Docker site — install/build happens inside the image.');
             } else {
@@ -393,40 +414,33 @@ async function execDeploy(task, socket) {
             // Ensure pnpm auto-approves dependency build scripts before install
             linkNpmrc(sharedDir, releaseDir, projectDir, pushLog);
 
-            let pkgManager = null;
-
-            if (isDocker) {
-                // Everything a Docker site needs is installed inside the image;
-                // the host release dir is just the build context.
-                pushLog('🐳 Docker site — install/build happens inside the image.');
+            if (isStatic) {
+                // Nginx serves the checkout as-is; an HTML-only repo has
+                // nothing to install and `npm install` would fail on it.
+                await runStaticBuild();
             } else {
-                // Step 4: Intelligent Install (shared dependency cache aware)
-                pkgManager = await installDependencies({
-                    sharedDir, projectDir, framework, pushLog,
-                    socket, deployId: deploy_id, siteId: site_id,
-                });
-            }
+                // Docker sites install/build inside the image (the release dir
+                // is only the build context); everything else installs, then
+                // runs build_cmd or the framework's default build.
+                const plan = planBuildSteps({ isStatic: false, isDocker, buildCmd: build_cmd });
+                if (plan.note) pushLog(plan.note);
 
-            // Step 5: Build
-            let defaultBuildCmd = null;
-            if (['NEXTJS', 'NESTJS', 'REACT_SPA'].includes(framework)) {
-                defaultBuildCmd = pkgManager === 'pnpm' ? 'pnpm build' : 'npm run build';
-            } else if (framework === 'LARAVEL') {
-                // Laravel's "build" is the artisan warm-up. migrate runs first so
-                // the cached config can't outlive a schema it doesn't match.
-                // storage:link is parenthesised so its "already exists" failure
-                // is tolerated without also swallowing a failed migrate — `&&`
-                // and `||` are left-associative, so a bare trailing `|| true`
-                // would mask an error anywhere earlier in the chain.
-                defaultBuildCmd = 'php artisan migrate --force'
-                    + ' && php artisan config:cache && php artisan route:cache && php artisan view:cache'
-                    + ' && (php artisan storage:link || true)';
-            }
-            let effectiveBuild = build_cmd || defaultBuildCmd;
+                let pkgManager = null;
+                if (plan.install) {
+                    // Step 4: Intelligent Install (shared dependency cache aware)
+                    pkgManager = await installDependencies({
+                        sharedDir, projectDir, framework, pushLog,
+                        socket, deployId: deploy_id, siteId: site_id,
+                    });
+                }
 
-            if (effectiveBuild) {
-                pushLog(`🔨 Building (${effectiveBuild})...`);
-                await execCmd(effectiveBuild, projectDir, pushLog, socket, deploy_id, site_id);
+                // Step 5: Build
+                const effectiveBuild = plan.buildCmd
+                    || (plan.useDefaultBuild ? defaultBuildCmd(framework, pkgManager) : null);
+                if (effectiveBuild) {
+                    pushLog(`🔨 Building (${effectiveBuild})...`);
+                    await execCmd(effectiveBuild, projectDir, pushLog, socket, deploy_id, site_id);
+                }
             }
         }
 
