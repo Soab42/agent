@@ -9,6 +9,7 @@ const { acquireFromUpload, acquireFromServerPath } = require('./artifact');
 const releaseStore = require('./release-store');
 const { planBuildSteps, defaultBuildCmd } = require('./build-plan');
 const { makeWebWritable } = require('./web-perms');
+const { linkSharedStorage } = require('./laravel-storage');
 
 const execFileAsync = promisify(execFile);
 
@@ -237,6 +238,16 @@ async function execDeploy(task, socket) {
         }
     };
 
+    // LARAVEL: storage/ lives in shared/ so uploads, logs and sessions outlive
+    // the release. Linked before any install, build or artisan step writes to it.
+    const shareLaravelStorage = (projectDir) => {
+        if (framework !== 'LARAVEL') return;
+        const liveProjectDir = fs.existsSync(currentLink)
+            ? (payload.root_folder ? path.join(currentLink, payload.root_folder) : currentLink)
+            : null;
+        linkSharedStorage({ sharedDir, projectDir, liveProjectDir, pushLog, symlink: forceSymlink });
+    };
+
     try {
         // Validate once up front — these three values flow into shell
         // commands, file paths, nginx config filenames, and PM2 process
@@ -327,6 +338,8 @@ async function execDeploy(task, socket) {
                 forceSymlink(path.join(sharedDir, '.env'), path.join(projectDir, '.env'), pushLog);
             }
 
+            shareLaravelStorage(projectDir);
+
             if (isStatic) {
                 await runStaticBuild();
             } else if (isDocker) {
@@ -367,6 +380,7 @@ async function execDeploy(task, socket) {
 
             // Ensure pnpm auto-approves build scripts for `pnpm install` inside deploy.sh
             linkNpmrc(sharedDir, releaseDir, projectDir, pushLog);
+            shareLaravelStorage(projectDir);
 
             const shellCmd = process.platform === 'win32' ? 'cmd /c deploy.bat' : 'bash deploy.sh';
             const scriptName = process.platform === 'win32' ? 'deploy.bat' : 'deploy.sh';
@@ -414,6 +428,7 @@ async function execDeploy(task, socket) {
 
             // Ensure pnpm auto-approves dependency build scripts before install
             linkNpmrc(sharedDir, releaseDir, projectDir, pushLog);
+            shareLaravelStorage(projectDir);
 
             if (isStatic) {
                 // Nginx serves the checkout as-is; an HTML-only repo has

@@ -24,13 +24,14 @@ test('hands existing dirs to the web group and skips missing ones', async () => 
     fs.mkdirSync(path.join(base, 'storage'));
     const calls = [];
     const group = await makeWebWritable(base, ['storage', 'bootstrap/cache'], () => {}, {
-        groupFile: groupFile(['www-data:x:33:']),
+        groupFile: groupFile(['www-data:x:33:']), user: 'proplay',
         run: async (cmd, args) => { calls.push([cmd, ...args]); },
     });
     assert.strictEqual(group, 'www-data');
-    assert.deepStrictEqual(calls[0], ['chgrp', '-R', 'www-data', path.join(base, 'storage')]);
+    assert.deepStrictEqual(calls[0], ['find', fs.realpathSync(path.join(base, 'storage')), '-user', 'proplay', '!', '-type', 'l', '-exec', 'chgrp', 'www-data', '{}', '+']);
     assert.ok(calls.every((c) => !c.join(' ').includes('bootstrap')));
-    assert.ok(calls.some((c) => c.includes('775')) && calls.some((c) => c.includes('664')));
+    assert.ok(calls.every((c) => c.includes('-user')), 'only files the agent owns');
+    assert.ok(calls.some((c) => c.includes('2775')) && calls.some((c) => c.includes('664')));
 });
 
 test('does nothing when none of the dirs exist', async () => {
@@ -53,4 +54,17 @@ test('a chgrp failure throws with the usermod fix', async () => {
         /usermod -aG www-data/,
     );
     assert.match(logs[0], /Operation not permitted/);
+});
+
+test('follows a symlinked dir to its target', async () => {
+    const base = tmp();
+    const shared = path.join(tmp(), 'storage');
+    fs.mkdirSync(shared);
+    fs.symlinkSync(shared, path.join(base, 'storage'));
+    const calls = [];
+    await makeWebWritable(base, ['storage'], () => {}, {
+        groupFile: groupFile(['www-data:x:33:']), user: 'proplay',
+        run: async (cmd, args) => { calls.push([cmd, ...args]); },
+    });
+    assert.strictEqual(calls[0][1], fs.realpathSync(shared));
 });
