@@ -195,6 +195,28 @@ function composeSupportsOverrideTag(version) {
     return patch >= 4;
 }
 
+/**
+ * Services that should come back after a reboot but whose compose file says
+ * nothing about it. From the JSON of `docker compose config`, where an explicit
+ * `restart: "no"` is present and an unset one is missing.
+ *
+ * Left out: services with a restart setting of their own, and one-off jobs that
+ * others wait for (`service_completed_successfully`), which would run forever.
+ */
+function composeServicesWithoutRestart(config) {
+    const services = (config && config.services) || {};
+    const jobs = new Set();
+    for (const svc of Object.values(services)) {
+        for (const [dep, opts] of Object.entries(svc.depends_on || {})) {
+            if (opts && opts.condition === 'service_completed_successfully') jobs.add(dep);
+        }
+    }
+    return Object.keys(services).filter((name) => {
+        const { restart, deploy } = services[name];
+        return !restart && !(deploy && deploy.restart_policy) && !jobs.has(name);
+    });
+}
+
 /** Find the compose file to use, if any. Returns a path relative to projectDir. */
 function findComposeFile(projectDir, dockerFile) {
     if (dockerFile && /(^|[/\\])(docker-)?compose[^/\\]*\.ya?ml$/i.test(dockerFile)) {
@@ -284,10 +306,13 @@ async function startCompose({ name, composeFile, projectDir, hostPort }, pushLog
     await sleep(SETTLE_MS);
     let states = '';
     try {
-        states = await runDocker([...base, 'ps', '-a', '--format', '{{.Service}}\t{{.State}}\t{{.Status}}'], { ...opts, quiet: true }, null);
+        states = await runDocker([...base, 'ps', '-a', '--format', '{{.Service}}\t{{.State}}\t{{.Status}}\t{{.ID}}'], { ...opts, quiet: true }, null);
     } catch { /* best effort */ }
+    const needsRestart = new Set(composeServicesWithoutRestart(config));
+    const toUpdate = [];
     for (const line of states.split('\n').filter(Boolean)) {
-        const [svc, state, status] = line.split('\t');
+        const [svc, state, status, id] = line.split('\t');
+        if (state === 'running' && id && needsRestart.has(svc)) toUpdate.push({ svc, id });
         if (state !== 'running') {
             pushLog(`${svc === targetService ? '❌' : 'ℹ️ '} Service "${svc}" is ${state} (${status}).`, svc === targetService ? 'stderr' : 'stdout');
         }
@@ -296,6 +321,20 @@ async function startCompose({ name, composeFile, projectDir, hostPort }, pushLog
             try { logs = await runDocker([...base, 'logs', '--tail', '50', svc], { ...opts, quiet: true }, null); } catch { /* none */ }
             if (logs) pushLog(logs, 'stderr');
             throw new Error(`Service "${svc}" stopped right after starting (${status}). Its last log lines are above.`);
+        }
+    }
+
+    // Without a restart policy the containers stay down after a reboot. Set here
+    // and not in the override file: only now is it known which services keep
+    // running (a migration that has finished must not be started again), and a
+    // policy during the check above would let a crash loop pass as running.
+    if (toUpdate.length) {
+        const names = [...new Set(toUpdate.map((c) => c.svc))].map((n) => `"${n}"`).join(', ');
+        try {
+            await runDocker(['update', '--restart', 'unless-stopped', ...toUpdate.map((c) => c.id)], { quiet: true }, null);
+            pushLog(`🔁 ${names} will start again after a reboot or crash. To change that, set "restart" in ${composeFile}.`);
+        } catch (e) {
+            pushLog(`⚠️  Could not set a restart policy on ${names} (${e.message}). Add "restart: unless-stopped" in ${composeFile}, or the site stays down after a reboot.`, 'stderr');
         }
     }
     pushLog(`✅ Compose project ${project} is up.`);
@@ -475,5 +514,6 @@ module.exports = {
     planComposePublish,
     composeOverrideYaml,
     composeSupportsOverrideTag,
+    composeServicesWithoutRestart,
     findComposeFile,
 };

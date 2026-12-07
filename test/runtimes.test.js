@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { execFileSync } = require('child_process');
 
 const rt = require('../runtimes');
 const dm = require('../docker-manager');
@@ -231,6 +232,95 @@ test('composeSupportsOverrideTag', () => {
     assert.equal(dm.composeSupportsOverrideTag('2.24.3'), false);
     assert.equal(dm.composeSupportsOverrideTag('2.20.0'), false);
     assert.equal(dm.composeSupportsOverrideTag(''), false);
+});
+
+test('composeServicesWithoutRestart leaves out own settings and jobs others wait for', () => {
+    const cfg = {
+        services: {
+            web: { depends_on: { migrate: { condition: 'service_completed_successfully' }, db: { condition: 'service_started' } } },
+            db: {},
+            migrate: {},
+            never: { restart: 'no' },
+            always: { restart: 'always' },
+            swarm: { deploy: { restart_policy: { condition: 'on-failure' } } },
+            limits: { deploy: { resources: {} } },
+        },
+    };
+    assert.deepEqual(dm.composeServicesWithoutRestart(cfg), ['web', 'db', 'limits']);
+    assert.deepEqual(dm.composeServicesWithoutRestart(null), []);
+});
+
+/**
+ * Deploy a compose project against a stand-in `docker` that answers `config`
+ * and `ps` from the arguments and records every call. Runs in a child process
+ * because the settle delay is read when the module loads.
+ */
+function composeDeploy({ config, ps, updateFails = false }) {
+    const dir = project({
+        'app/compose.yml': 'services: {}',
+        'config.json': JSON.stringify(config),
+        'ps.txt': ps.map((row) => row.join('\t')).join('\n') + '\n',
+        'bin/docker': `#!/bin/sh
+echo "$*" >> "$FAKE/calls.txt"
+case " $* " in
+  *" update "*) ${updateFails ? 'echo refused >&2; exit 1' : 'exit 0'} ;;
+  *" config "*) cat "$FAKE/config.json" ;;
+  *" ps "*) cat "$FAKE/ps.txt" ;;
+  *" version "*) echo 2.40.3 ;;
+esac
+`,
+        'run.js': `
+const dm = require(${JSON.stringify(require.resolve('../docker-manager'))});
+const log = [];
+dm.startOrRestartContainer(
+    { site_id: 'abc', site_name: 'shop.test', port: 3002, project_dir: process.env.FAKE + '/app' },
+    (line) => log.push(line),
+).then(() => null, (e) => e.message).then((error) => console.log(JSON.stringify({ error, log })));
+`,
+    });
+    fs.chmodSync(path.join(dir, 'bin/docker'), 0o755);
+    const out = execFileSync(process.execPath, [path.join(dir, 'run.js')], {
+        encoding: 'utf8',
+        env: { ...process.env, FAKE: dir, PATH: `${dir}/bin:${process.env.PATH}`, PROPLAY_DOCKER_SETTLE_MS: '1' },
+    });
+    const calls = fs.readFileSync(path.join(dir, 'calls.txt'), 'utf8').split('\n');
+    return { ...JSON.parse(out), updates: calls.filter((c) => c.startsWith('update ')) };
+}
+
+const published = { ports: [{ target: 80, published: '3002' }] };
+
+test('a compose deploy sets a restart policy on what is still running', () => {
+    const r = composeDeploy({
+        config: { services: { web: published, worker: {}, seed: {}, cron: { restart: 'no' } } },
+        ps: [
+            ['web', 'running', 'Up 5 seconds', 'id-web'],
+            ['worker', 'running', 'Up 5 seconds', 'id-w1'],
+            ['worker', 'running', 'Up 5 seconds', 'id-w2'],
+            ['seed', 'exited', 'Exited (0) 3 seconds ago', 'id-seed'],
+            ['cron', 'running', 'Up 5 seconds', 'id-cron'],
+        ],
+    });
+    assert.equal(r.error, null);
+    assert.deepEqual(r.updates, ['update --restart unless-stopped id-web id-w1 id-w2']);
+});
+
+test('a compose deploy that fails its check sets no restart policy', () => {
+    const r = composeDeploy({
+        config: { services: { web: published, db: {} } },
+        ps: [['db', 'running', 'Up 5 seconds', 'id-db'], ['web', 'exited', 'Exited (1) 3 seconds ago', 'id-web']],
+    });
+    assert.ok(r.error);
+    assert.deepEqual(r.updates, []);
+});
+
+test('a compose deploy succeeds with a warning when the policy cannot be set', () => {
+    const r = composeDeploy({
+        config: { services: { web: published } },
+        ps: [['web', 'running', 'Up 5 seconds', 'id-web']],
+        updateFails: true,
+    });
+    assert.equal(r.error, null);
+    assert.ok(r.log.some((l) => l.includes('Could not set a restart policy on "web"')));
 });
 
 test('findComposeFile accepts compose.yaml as an explicit file', () => {

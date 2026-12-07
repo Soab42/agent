@@ -11,6 +11,9 @@ const { issueSsl } = require('./ssl');
 const { startMetrics } = require('./metrics');
 const { handleFileManager } = require('./filemanager');
 const { handleServices } = require('./services');
+const { handleSshLogins } = require('./ssh-logins');
+const { handleSystemUsers } = require('./system-users');
+const { handleRedisConfig } = require('./redis-config');
 const { handleExec } = require('./exec');
 const { handleNginxUpdate, handleNginxGet, handleNginxSave } = require('./nginx-manager');
 const { handleVhost } = require('./vhost-manager');
@@ -176,6 +179,20 @@ socket.on('task', async (task) => {
             case 'SERVICE_RESTART':
             case 'SERVICE_STATUS':
                 await handleServices(task, socket);
+                break;
+            case 'SSH_LOGINS_WATCH':
+                await handleSshLogins(task, socket);
+                break;
+            case 'SYSTEM_USERS_LIST':
+            case 'SYSTEM_USER_CREATE':
+            case 'SYSTEM_USER_DELETE':
+            case 'SYSTEM_USER_KEY_ADD':
+            case 'SYSTEM_USER_KEY_REMOVE':
+                await handleSystemUsers(task, socket);
+                break;
+            case 'REDIS_CONFIG_GET':
+            case 'REDIS_CONFIG_SAVE':
+                await handleRedisConfig(task, socket);
                 break;
             case 'EXEC':
                 await handleExec(task, socket);
