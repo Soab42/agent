@@ -93,7 +93,7 @@ async function rollback(task, socket) {
         }
 
         console.log(`✅ Rolled back to ${release_id}`);
-        socket.emit('deploy:status', { siteId: site_id, status: 'SUCCESS' });
+        socket.emit('deploy:status', { siteId: site_id, status: 'SUCCESS', releaseId: release_id });
     } catch (err) {
         console.error(`Rollback failed: ${err.message}`);
         socket.emit('deploy:status', { siteId: site_id, status: 'FAILED' });

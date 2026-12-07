@@ -68,5 +68,6 @@ test('nginx-served sites roll back with the symlink alone', async (t) => {
     const { run, events, pm2Calls } = setup(t);
     await run({ framework: 'STATIC' });
     assert.equal(events.at(-1).data.status, 'SUCCESS');
+    assert.equal(events.at(-1).data.releaseId, 'rel-1', 'the control plane records this as the live release');
     assert.deepEqual(pm2Calls(), []);
 });

@@ -260,14 +260,16 @@ for tool in pm2 pnpm; do
     fi
 done
 
-# 2. Setup Directory and Download Agent
+# 2. Download the agent
+# The new copy is built next to the current one and swapped in only once it is
+# complete. Re-running this script must never leave a server without an agent
+# because a download or `npm install` failed halfway.
 echo "📂 Downloading Agent..."
-sudo mkdir -p /opt/proplay-agent
-sudo chown -R $AGENT_USER:$AGENT_USER /opt/proplay-agent
-cd /opt/proplay-agent
-
-# Clean up any existing content
-rm -rf .git * .env .gitignore
+AGENT_DIR="/opt/proplay-agent"
+STAGE_DIR="$(sudo mktemp -d "$AGENT_DIR.new.XXXXXX")"
+trap 'cd /; sudo rm -rf -- "$STAGE_DIR"' EXIT
+sudo chown "$(id -u):$(id -g)" "$STAGE_DIR"
+cd "$STAGE_DIR"
 
 # Clone the standalone agent repository
 if [ -n "$GIT_TOKEN" ]; then
@@ -282,17 +284,31 @@ chmod +x update.sh
 
 # 3. Create .env file
 echo "🔑 Finalizing configuration..."
-cat <<EOF > .env
+(umask 077; cat <<EOF > .env
 CONTROL_PLANE_URL=$CONTROL_PLANE
 AGENT_TOKEN=$TOKEN
 ENCRYPTION_KEY=$ENCRYPTION_KEY
 EOF
+)
 
-# When run as root (e.g. by the panel's SSH provisioning) the clone, npm
-# install and .env above are root-owned; hand them to the agent user so
-# update.sh (git pull as that user) and the service itself can use them.
-sudo chown -R "$AGENT_USER:$AGENT_USER" /opt/proplay-agent
-chmod 600 /opt/proplay-agent/.env
+# The files above belong to whoever runs this script (root, when the panel
+# provisions over SSH); hand them to the agent user so update.sh (git pull as
+# that user) and the service itself can use them. mktemp made the folder 0700.
+sudo chmod 755 "$STAGE_DIR"
+sudo chown -R "$AGENT_USER:$AGENT_USER" "$STAGE_DIR"
+
+cd /
+OLD_DIR="$STAGE_DIR.old"
+if [ -e "$AGENT_DIR" ]; then
+    sudo mv -T "$AGENT_DIR" "$OLD_DIR"
+fi
+if ! sudo mv -T "$STAGE_DIR" "$AGENT_DIR"; then
+    if [ -e "$OLD_DIR" ]; then sudo mv -T "$OLD_DIR" "$AGENT_DIR"; fi
+    echo "❌ Could not put the new agent in $AGENT_DIR; the previous one was kept."
+    exit 1
+fi
+trap - EXIT
+sudo rm -rf -- "$OLD_DIR"
 
 # PM2 hosts the sites (Node apps, queue workers). Its daemon gets a systemd
 # unit of its own: spawned by the agent instead, it lives in the agent's

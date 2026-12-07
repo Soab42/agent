@@ -39,7 +39,7 @@ function streamLogs(task, socket) {
         proc = spawn('journalctl', ['-u', `${site_name}.service`, '-f', '-n', '200', '--output=cat'], { shell: false });
     } else if (source === 'pm2') {
         // PM2 logs for the specific site - use site_name since PM2 processes are named after the site
-        proc = spawn('pm2', ['logs', pm2Name, '--lines', '200', '--no-colors'], { shell: false });
+        proc = spawn('pm2', ['logs', pm2Name, '--lines', '200', '--no-color'], { shell: false });
     } else if (source === 'docker') {
         // A compose site's containers share a project label; a plain one is
         // the container named like the PM2 process would be.
@@ -71,11 +71,11 @@ function streamLogs(task, socket) {
     });
 
     proc.stderr.on('data', (data) => {
-        // `docker logs` replays the container's stderr on its own stderr —
-        // that is app output, not a streaming error, so keep it in the tab.
-        const lines = source === 'docker' ? data.toString().split('\n').filter(Boolean) : [data.toString().trim()];
-        for (const message of lines) {
-            socket.emit('log:line', { siteId: site_id, message, source: source === 'docker' ? 'docker' : 'stderr' });
+        // Keep it in the tab it belongs to. `docker logs` replays the
+        // container's stderr here, and for the others it says why there is no
+        // log to show (no such file, a rejected option).
+        for (const message of data.toString().split('\n').filter(Boolean)) {
+            socket.emit('log:line', { siteId: site_id, message, source });
         }
     });
 
