@@ -50,6 +50,13 @@ test('rollback re-creates the PM2 process from the rolled-back release', async (
     }
 });
 
+test('rollback starts an MCP server from its configured entry point', async (t) => {
+    const { run, events, pm2Calls } = setup(t);
+    await run({ framework: 'MCP_SERVER', start_cmd: null, start_args: null, pm2_instances: '1', mcp_runtime: 'python', mcp_entry: 'src/app.py:mcp' });
+    assert.equal(events.at(-1).data.status, 'SUCCESS');
+    assert.match(pm2Calls().find((c) => c.includes('|start')), /fastmcp run src\/app\.py:mcp .*--host 127\.0\.0\.1 --port 3001/);
+});
+
 test('rollback without start settings fails instead of claiming success', async (t) => {
     const { run, events, pm2Calls } = setup(t);
     await run({ framework: 'NODEJS' });

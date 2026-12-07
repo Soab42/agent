@@ -81,6 +81,8 @@ async function rollback(task, socket) {
                     start_args: payload.start_args,
                     pm2_instances: payload.pm2_instances,
                     project_dir: projectDir,
+                    mcp_runtime: payload.mcp_runtime,
+                    mcp_entry: payload.mcp_entry,
                 }, log);
             } else {
                 // A control plane older than this agent doesn't send the start
