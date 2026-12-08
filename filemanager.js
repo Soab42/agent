@@ -64,6 +64,11 @@ function safePath(inputPath) {
     return resolved;
 }
 
+/** rename(2) replaces a file of the same name without a word. */
+function refuseTaken(target) {
+    if (fs.lstatSync(target, { throwIfNoEntry: false })) throw new Error(`"${path.basename(target)}" already exists there`);
+}
+
 async function handleFileManager(task, socket) {
     const { task_id, action, payload = {} } = task;
 
@@ -96,17 +101,20 @@ async function handleFileManager(task, socket) {
                     const fullPath = path.join(dir, e.name);
                     let size = 0;
                     let mtime = null;
+                    let isDir = e.isDirectory();
                     if (e.name !== 'node_modules') {
                         try {
                             const stat = fs.statSync(fullPath);
                             size = stat.size;
                             mtime = stat.mtime.toISOString();
+                            // A link to a folder, such as a site's `current`, opens like one.
+                            isDir = stat.isDirectory();
                         } catch {}
                     }
                     return {
                         name: e.name,
                         path: fullPath,
-                        isDir: e.isDirectory(),
+                        isDir,
                         isSymlink: e.isSymbolicLink(),
                         size,
                         mtime,
@@ -133,7 +141,13 @@ async function handleFileManager(task, socket) {
                     respond(null, `File too large to edit (${Math.round(stat.size / 1024)}KB > 2MB)`);
                     break;
                 }
-                const content = fs.readFileSync(filePath, 'utf8');
+                const raw = fs.readFileSync(filePath);
+                const content = raw.toString('utf8');
+                // Saving it again as text would damage it.
+                if (!Buffer.from(content, 'utf8').equals(raw) || raw.includes(0)) {
+                    respond(null, 'This is not a text file, so it cannot be opened here');
+                    break;
+                }
                 respond({ path: filePath, content, size: stat.size, mtime: stat.mtime.toISOString() });
                 break;
             }
@@ -157,8 +171,19 @@ async function handleFileManager(task, socket) {
             case 'FS_RENAME': {
                 const oldPath = safePath(payload.oldPath);
                 const newPath = safePath(payload.newPath);
+                refuseTaken(newPath);
                 fs.renameSync(oldPath, newPath);
                 respond({ oldPath, newPath, renamed: true });
+                break;
+            }
+
+            case 'FS_COPY': {
+                const sourcePath = safePath(payload.sourcePath);
+                const destPath = safePath(payload.destPath);
+                refuseTaken(destPath);
+                if (destPath.startsWith(sourcePath + path.sep)) throw new Error('A folder cannot be copied into itself');
+                await fs.promises.cp(sourcePath, destPath, { recursive: true, errorOnExist: true, force: false, verbatimSymlinks: true });
+                respond({ sourcePath, destPath, copied: true });
                 break;
             }
 

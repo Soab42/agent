@@ -7,6 +7,7 @@ const path = require('path');
 const { generateNginxConfig, carryOverVhost } = require('./nginx');
 const { acquireFromUpload, acquireFromServerPath } = require('./artifact');
 const releaseStore = require('./release-store');
+const { RUN_DEPLOY_SCRIPT, prepareDeployScript, assertStillAt } = require('./deploy-script');
 const { planBuildSteps, defaultBuildCmd } = require('./build-plan');
 const runtimes = require('./runtimes');
 const { makeWebWritable } = require('./web-perms');
@@ -73,7 +74,9 @@ async function execCmd(cmd, cwd, pushLog, socket, deployId, siteId, extraEnv = {
         const proc = spawn(parts[0], parts.slice(1), {
             cwd,
             shell: true,
-            env: { ...process.env, ...extraEnv }
+            // pnpm 11 no longer reads this from .npmrc (see ensureSharedNpmrc), and
+            // `pnpm install` then fails although everything is installed.
+            env: { ...process.env, pnpm_config_dangerously_allow_all_builds: 'true', ...extraEnv }
         });
         proc.stdout.on('data', d => pushLog(d.toString().trimEnd(), 'stdout'));
         proc.stderr.on('data', d => pushLog(d.toString().trimEnd(), 'stderr'));
@@ -411,14 +414,15 @@ async function execDeploy(task, socket) {
                 await prepareNativeRuntime(projectDir);
             }
 
-            const shellCmd = process.platform === 'win32' ? 'cmd /c deploy.bat' : 'bash deploy.sh';
-            const scriptName = process.platform === 'win32' ? 'deploy.bat' : 'deploy.sh';
+            const isWindows = process.platform === 'win32';
+            const shellCmd = isWindows ? 'cmd /c deploy.bat' : RUN_DEPLOY_SCRIPT;
+            const scriptName = isWindows ? 'deploy.bat' : 'deploy.sh';
 
             // Write deploy script to shared/ (always update so latest version is used),
             // then symlink into the release dir — just like .env.
             // A symlink is never flagged as an untracked file by git.
             const sharedScriptPath = path.join(sharedDir, scriptName);
-            fs.writeFileSync(sharedScriptPath, payload.deploy_script, { mode: 0o755 });
+            fs.writeFileSync(sharedScriptPath, isWindows ? payload.deploy_script : prepareDeployScript(payload.deploy_script, { rebuild: !!restoreCommit }), { mode: 0o755 });
             pushLog(`📜 Deploy script written to shared: ${sharedScriptPath}`);
             forceSymlink(sharedScriptPath, path.join(releaseDir, scriptName), pushLog);
             pushLog(`🔗 Symlinked ${scriptName} into release dir`);
@@ -439,7 +443,13 @@ async function execDeploy(task, socket) {
                 PROPLAY_DOMAIN: payload.domain || site_name,
             };
 
-            await execCmd(shellCmd, releaseDir, pushLog, socket, deploy_id, site_id, deployEnv);
+            try {
+                await execCmd(shellCmd, releaseDir, pushLog, socket, deploy_id, site_id, deployEnv);
+            } catch (err) {
+                pushLog('ℹ️  The script stops at the first command that fails. If a command may fail, put "|| true" after it.');
+                throw new Error(`A command in the deploy script failed, so this release did not go live. ${err.message}`);
+            }
+            if (restoreCommit && repoCache) assertStillAt(releaseDir, baseCommit);
         } else {
             // Step 3: source tree — already checked out from shared/repo in Step 1.
             pushLog(`📌 Deploying ${redactUrl(repo_url)} @ ${gitBranch} (${(baseCommit || '').slice(0, 8)})`);

@@ -27,6 +27,20 @@ async function sudoWriteConfig(destPath, content) {
     }
 }
 
+/**
+ * The file behind a link into sites-available. Writing over the link instead
+ * would leave two configs of the same name, and the old one is the one other
+ * pages show.
+ */
+function linkTarget(configPath) {
+    try {
+        const target = fs.realpathSync(configPath);
+        const available = path.join(fs.realpathSync(path.dirname(configPath)), '..', 'sites-available');
+        if (path.dirname(target) === available) return target;
+    } catch (e) { /* No file yet. */ }
+    return configPath;
+}
+
 async function testAndReload() {
     await run('sudo', ['nginx', '-t']);
     await run('sudo', ['systemctl', 'reload', 'nginx']);
@@ -59,7 +73,7 @@ async function handleNginxSave(task, socket) {
         // sanitizeFileName rejects any site_name with path/shell metacharacters,
         // so configPath (and the derived destination) is always a safe,
         // in-directory path before the privileged mv runs.
-        const configPath = sanitizeFileName(`${site_name}.conf`, NGINX_CONF_DIR);
+        const configPath = linkTarget(sanitizeFileName(`${site_name}.conf`, NGINX_CONF_DIR));
         const previous = fs.existsSync(configPath) ? fs.readFileSync(configPath, 'utf8') : null;
         await sudoWriteConfig(configPath, content);
         try {
@@ -114,6 +128,9 @@ async function handleNginxUpdate(task, socket) {
         });
         console.log(`📄 Generated Nginx config (first 100 chars): ${config.substring(0, 100)}...`);
 
+        // What Nginx reads now, through the link if there is one.
+        const previous = fs.existsSync(enabledFile) ? fs.readFileSync(enabledFile, 'utf8') : null;
+
         // Debian-style robust update: available -> enabled link
         if (availableFile) {
             await sudoWriteConfig(availableFile, config);
@@ -129,7 +146,19 @@ async function handleNginxUpdate(task, socket) {
             await sudoWriteConfig(enabledFile, config);
         }
 
-        await testAndReload();
+        try {
+            await testAndReload();
+        } catch (err) {
+            // As in handleNginxSave: a config that fails `nginx -t` would also
+            // block the next reload of every other site on the server.
+            if (previous !== null) {
+                await sudoWriteConfig(availableFile || enabledFile, previous);
+            } else {
+                await run('sudo', ['rm', '-f', enabledFile]);
+                if (availableFile) await run('sudo', ['rm', '-f', availableFile]);
+            }
+            throw err;
+        }
 
         console.log(`✅ Nginx config updated for ${site_name}`);
         socket.emit('nginx:response', { task_id: task_id, success: true });

@@ -135,6 +135,31 @@ function isEnabled(layoutInfo, fileName) {
     return fs.existsSync(path.join(layoutInfo.enabledDir, fileName));
 }
 
+/** The entry in sites-enabled when it is a file of its own, not a link. */
+function enabledFile(layoutInfo, fileName) {
+    if (layoutInfo.layout !== 'debian') return null;
+    const enabledPath = sanitizeFileName(fileName, layoutInfo.enabledDir);
+    try {
+        return fs.lstatSync(enabledPath).isFile() ? enabledPath : null;
+    } catch (e) {
+        return null;
+    }
+}
+
+/**
+ * The file nginx reads for this config. That is the one in sites-enabled when
+ * it is not a link: a copy of the same name in sites-available is then stale.
+ */
+function configFile(layoutInfo, fileName) {
+    const own = enabledFile(layoutInfo, fileName);
+    if (own) return own;
+    const source = sanitizeFileName(fileName, layoutInfo.sourceDir);
+    if (fs.existsSync(source)) return source;
+    const enabledPath = layoutInfo.enabledDir && sanitizeFileName(fileName, layoutInfo.enabledDir);
+    if (enabledPath && fs.existsSync(enabledPath)) return enabledPath;
+    throw new Error(`Config not found: ${fileName}`);
+}
+
 async function listVhosts() {
     const layoutInfo = detectLayout();
     const vhosts = [];
@@ -145,9 +170,14 @@ async function listVhosts() {
         throw new Error(`Cannot read ${layoutInfo.sourceDir}: ${e.message}`);
     }
 
+    let ownFiles = new Set();
+    if (layoutInfo.layout === 'debian' && fs.existsSync(layoutInfo.enabledDir)) {
+        ownFiles = new Set(fs.readdirSync(layoutInfo.enabledDir, { withFileTypes: true }).filter((e) => e.isFile()).map((e) => e.name));
+    }
+
     for (const fileName of entries) {
         if (isReservedFile(fileName)) continue;
-        const filePath = path.join(layoutInfo.sourceDir, fileName);
+        const filePath = path.join(ownFiles.has(fileName) ? layoutInfo.enabledDir : layoutInfo.sourceDir, fileName);
         let stat;
         try {
             stat = fs.statSync(filePath); // follows symlinks
@@ -182,14 +212,7 @@ async function listVhosts() {
 
 async function getVhost({ file_name }) {
     const layoutInfo = detectLayout();
-    let filePath = sanitizeFileName(file_name, layoutInfo.sourceDir);
-    if (!fs.existsSync(filePath) && layoutInfo.layout === 'debian') {
-        // Config may exist only in sites-enabled
-        filePath = sanitizeFileName(file_name, layoutInfo.enabledDir);
-    }
-    if (!fs.existsSync(filePath)) {
-        throw new Error(`Config not found: ${file_name}`);
-    }
+    const filePath = configFile(layoutInfo, file_name);
     return {
         content: fs.readFileSync(filePath, 'utf8'),
         path: filePath,
@@ -199,13 +222,7 @@ async function getVhost({ file_name }) {
 
 async function saveVhost({ file_name, content }) {
     const layoutInfo = detectLayout();
-    let filePath = sanitizeFileName(file_name, layoutInfo.sourceDir);
-    if (!fs.existsSync(filePath) && layoutInfo.layout === 'debian') {
-        filePath = sanitizeFileName(file_name, layoutInfo.enabledDir);
-    }
-    if (!fs.existsSync(filePath)) {
-        throw new Error(`Config not found: ${file_name}`);
-    }
+    const filePath = configFile(layoutInfo, file_name);
 
     const backup = readIfExists(filePath);
     await sudoWrite(filePath, content);
@@ -295,14 +312,20 @@ async function deleteVhost({ file_name }) {
 
     // Only config files are removed — doc roots and logs are never touched.
     const backup = readIfExists(filePath);
+    const own = enabledFile(layoutInfo, file_name);
+    const ownBackup = own && readIfExists(own);
+    const linked = !own && enabledPath && fs.existsSync(enabledPath);
     if (enabledPath) await run('sudo', ['rm', '-f', enabledPath]);
     await run('sudo', ['rm', '-f', filePath]);
 
     try {
         await testAndReload();
     } catch (err) {
-        // e.g. another config includes this file — restore it
+        // e.g. another config includes this file — put everything back, or
+        // the site would be off although the delete failed.
         if (backup !== null) await sudoWrite(filePath, backup);
+        if (own) await sudoWrite(own, ownBackup);
+        else if (linked) await run('sudo', ['ln', '-sf', filePath, enabledPath]);
         throw err;
     }
     return { success: true };
@@ -315,6 +338,8 @@ async function enableVhost({ file_name }) {
     }
     const filePath = sanitizeFileName(file_name, layoutInfo.sourceDir);
     const enabledPath = sanitizeFileName(file_name, layoutInfo.enabledDir);
+    // Already on. Never put a link over a file that nginx is using.
+    if (fs.existsSync(enabledPath)) return { success: true };
     if (!fs.existsSync(filePath)) {
         throw new Error(`Config not found: ${file_name}`);
     }
@@ -339,9 +364,17 @@ async function disableVhost({ file_name }) {
         throw new Error(`Config is not enabled: ${file_name}`);
     }
 
-    // Remove only the symlink — the sites-available file is preserved.
-    await run('sudo', ['rm', '-f', enabledPath]);
-    await testAndReload();
+    // A link is removed. A file of its own moves to sites-available, where it
+    // can be enabled again: removing it would delete the config for good.
+    const filePath = sanitizeFileName(file_name, layoutInfo.sourceDir);
+    if (enabledFile(layoutInfo, file_name)) await run('sudo', ['mv', enabledPath, filePath]);
+    else await run('sudo', ['rm', '-f', enabledPath]);
+    try {
+        await testAndReload();
+    } catch (err) {
+        await run('sudo', ['ln', '-sf', filePath, enabledPath]);
+        throw err;
+    }
     return { success: true };
 }
 

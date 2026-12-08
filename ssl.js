@@ -44,6 +44,9 @@ async function issueSsl(task, socket) {
             '-d', domain,
             '--non-interactive', '--agree-tos',
             '-m', email,
+            // Certbot keeps this for renewals. Without it Nginx goes on with the
+            // old certificate until something else reloads it.
+            '--deploy-hook', 'systemctl reload nginx',
         ]);
 
         console.log(`✅ SSL Issued for ${domain}`);

@@ -171,6 +171,7 @@ socket.on('task', async (task) => {
             case 'FS_DELETE':
             case 'FS_RENAME':
             case 'FS_MKDIR':
+            case 'FS_COPY':
             case 'FS_CREATE':
                 await handleFileManager(task, socket);
                 break;
